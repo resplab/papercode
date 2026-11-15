@@ -1,0 +1,1238 @@
+---
+title: "GUSTO case study: variance decomposition for all metrics"
+author: "Mohsen Sadatsafavi"
+date: "2026.11.15"
+output: html_document
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+# bayespred: the public package, github.com/resplab/bayespred, pinned to the
+# commit in BAYESPRED_SHA below (the render stops on any other version).
+suppressMessages({ library(bayespred); library(predtools); library(knitr) })
+source("core.R")
+set.seed(1)
+```
+
+One GUSTO region develops the model and another validates it, drawn from
+different geographic regions so that transportability is genuinely at stake.
+Region 16 is a non-US region (n = 1,231, 99 events, EPV 14) and
+region 10 is from US (n = 1,717, 95 events). Event counts are nearly equal, so development and
+validation get a balanced amount of information. Results are written to
+`gusto_collector.rds` in this folder, which the manuscript reads.
+
+```{r params}
+DEV_REGION <- 16          # non-US, smallest (99 events, EPV 14) -- Table 2 only
+VAL_REGION <- 10          # US, smallest (95 events)             -- Table 2 only
+# 5000 (was 2000, 2026-10-20): at 2000 the Monte Carlo SE of M^2 was 1.15-1.35
+# percentage points for the C statistic, ICI and C*; 5000 brings every metric
+# under MCSE_TOL. The SE is measured (m2_mcse, resampling the draws), not
+# assumed, and the manuscript stops if any metric exceeds the tolerance.
+N_SIM        <- 5000
+MCSE_TOL     <- 0.01      # Monte Carlo SE of M^2, as a proportion (1 point)
+MCSE_B       <- 1000      # resamples of the draws behind each Table 2 SE
+MCSE_B_GRID  <- 200       # the same, per grid task (cheap; averaged over cells)
+NB_Z         <- c(0.02, 0.05, 0.10)
+ICI_SMOOTHER <- "ns"      # "loess" for the Austin & Steyerberg original
+
+PRIOR <- bayespred::bridge()
+# The public bayespred commit the paper's results were produced with.
+BAYESPRED_SHA <- "4ddad95b598be62ff0429791945c2e101c2affc1"
+if (!identical(packageDescription("bayespred")$RemoteSha, BAYESPRED_SHA))
+  stop("bayespred is not at commit ", substr(BAYESPRED_SHA, 1, 7), "; install it with ",
+       "remotes::install_github(\"resplab/bayespred@", substr(BAYESPRED_SHA, 1, 7), "\")")
+
+# The sample-size grid below splits the WHOLE cohort, not the two regions above.
+GRID_FRAC  <- c(1/30, 1/10, 1/3, 1)       # of each half; same on both axes
+GRID_PRIOR <- PRIOR
+N_SIM_GRID <- 1000                        # theta draws per cell
+# ICI and C* (Algorithm 2) need more: at 1000, six cells had a Monte Carlo SE
+# of the cell's M^2 above MCSE_TOL (max 1.25 points); 2000 brings them under.
+N_SIM_GRID_BOOT <- 2000
+N_REP      <- 10                          # independent replicate splits
+N_CORES    <- 10                          # 1 = serial
+GRID_RUN   <- c("random")                 # which designs (DESIGNS below) to compute
+# FALSE reuses the grid already in gusto_collector.rds, so Table 2 and the
+# calibration figure can be refreshed without paying for the grid again.
+RUN_GRID   <- TRUE
+# The substitution diagnostic of the appendix. Three evaluations of the metric
+# per draw (the observed sample and two independent bootstrap replicates), so
+# it costs about half again what the Table 2 block does; FALSE reuses whatever
+# the collector already holds.
+RUN_BIAS   <- TRUE
+SEED_BIAS  <- 20260821
+# The nested reference of the supplement: Table 2's own theta draws, each with
+# N_GOLD_R bootstrap replicates, so that the reported numbers are compared with
+# the unapproximated decomposition on common random numbers. N_SIM * N_GOLD_R
+# evaluations per metric, spread over N_CORES; FALSE reuses the collector's.
+RUN_GOLD   <- TRUE
+N_GOLD_R   <- 50
+N_GOLD_SE  <- 2000        # resamples of the draws, for the Monte Carlo SEs
+SEED_GOLD  <- 20260922
+FIG_DIR    <- "figures"
+```
+
+Every metric gets the same number of draws. The per-draw costs differ --- the
+calibration slope refits a GLM, the C statistic recomputes DeLong, ICI fits a
+loess --- but at a validation sample of this size none of them is prohibitive.
+Note that the paired bootstrap route used by ICI and C\* is a single loop
+costing `2 * N_SIM` evaluations, with no inner replicate loop; it is the
+per-evaluation cost of the metric, not the route, that drives runtime.
+
+GUSTO data preparation lives here rather than in `core.R`, which holds only the
+machinery that is not tied to any one dataset. Predictors are centred on the
+pooled means so that every subset shares one parameterisation, and both `region`
+and `us` are carried so the data can be split either way.
+
+```{r gusto}
+GUSTO_FM <- Y ~ X1 + X2 + X3 + X4 + X5 + X6 + X7
+GUSTO_US <- c(1, 7, 9, 10, 11, 12, 14, 15)   # US regions; the rest are non-US
+
+gusto_frame <- function() {
+  e <- new.env()
+  utils::data(gusto, package = "predtools", envir = e)
+  g <- e$gusto
+  d <- data.frame(
+    Y  = g$day30,
+    X1 = g$age,
+    X2 = as.numeric(g$miloc == "Other"),
+    X3 = as.numeric(g$miloc == "Anterior"),
+    X4 = as.numeric(g$pmi == "yes"),
+    X5 = as.numeric(g$Killip) - 1,
+    X6 = pmin(g$sysbp, 100),
+    X7 = g$pulse,
+    region = g$regl)
+  # Offsets recorded on the CLINICAL scale, so the fitted equation can be
+  # written directly in terms of age, Killip class, SBP and pulse rather than
+  # in terms of X1..X7. Note X5 is Killip minus one and centring absorbs that
+  # one, so the offset that belongs beside a "Killip class" label is the mean
+  # Killip class itself, not the mean of X5.
+  ctr <- c(X1 = mean(g$age), X5 = mean(as.numeric(g$Killip)),
+           X6 = mean(pmin(g$sysbp, 100)), X7 = mean(g$pulse))
+  for (v in c("X1", "X5", "X6", "X7")) d[[v]] <- d[[v]] - mean(d[[v]])
+  attr(d, "centre") <- ctr
+  d$us       <- d$region %in% GUSTO_US
+  d
+}
+```
+
+```{r data}
+d   <- gusto_frame()
+dev <- d[d$region == DEV_REGION, ]
+val <- d[d$region == VAL_REGION, ]
+
+m      <- posterior(bpmfit(GUSTO_FM, data = dev, family = binomial(),
+                           prior = PRIOR))
+Xv     <- model.matrix(GUSTO_FM, val)
+yv     <- val$Y
+pi_hat <- .pred_fun()(coef(m), Xv)
+
+kable(data.frame(
+  role   = c("development", "validation"),
+  region = c(DEV_REGION, VAL_REGION),
+  group  = c(ifelse(dev$us[1], "US", "non-US"), ifelse(val$us[1], "US", "non-US")),
+  n      = c(nrow(dev), nrow(val)),
+  events = c(sum(dev$Y), sum(yv)),
+  rate   = sprintf("%.2f%%", 100 * c(mean(dev$Y), mean(yv)))),
+  align = "lccccc")
+```
+
+## Metrics
+
+Ordered as in Table 1 of the manuscript. The calibration fit retains its
+intercept as a nuisance parameter but only the slope is reported, so `calibration()`
+is wrapped to drop the intercept row. Metrics with an analytic variance take the
+`"metric"` route; ICI and C\* have none and take the paired bootstrap.
+
+```{r spec}
+# mean_cal, log_oe and calibration offer a fixed- or random-design variance.
+# They are called here with no `design` argument on purpose, so every result
+# reflects each function's own default in core.R; the save chunk records which
+# defaults those were.
+cal_slope <- function(pi, y, var = TRUE) calibration(pi, y, var)[2, , drop = FALSE]
+# Net benefit relative to the better default strategy, NB_model -
+# max(0, NB_treat-all): the metric Tables 1 and 2 report. dnb()'s default
+# analytic variance treats (NB_model, NB_treat-all) as bivariate normal, so
+# uncertainty about which default is better is carried through (see core.R).
+# dnb() labels its rows with %g, which writes 0.10 as "dNB(0.1)" next to
+# "dNB(0.02)"; relabelled to a common two decimals so the thresholds read as
+# one family.
+dnb_z     <- function(pi, y, var = TRUE) {
+  r <- dnb(pi, y, var, thresholds = NB_Z)
+  rownames(r) <- sprintf("dNB(%.2f)", NB_Z)
+  r
+}
+# ICI on the natural-spline smoother throughout: five times faster than loess,
+# which matters because the paired route calls it twice per draw, and its fitted
+# values need no clamping to [0,1]. It is a different number from the loess ICI
+# of the original paper, so the choice is pinned here rather than left implicit.
+ici_ns    <- function(pi, y, var = TRUE) ici(pi, y, var, smoother = ICI_SMOOTHER)
+
+# `cost` is the measured per-draw cost in milliseconds at n = 4,352, doubled for
+# the two bootstrap-route metrics because the paired loop evaluates twice. It is
+# used only to dispatch the expensive tasks first, so the load-balanced tail
+# stays short; the numbers need to be roughly right, not exact.
+SPEC <- list(
+  list(f = brier,     vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 0.1),
+  # The log score is the one metric that returns a non-finite value if a drawn
+  # theta saturates plogis() to exactly 1. That happened under a flat prior at
+  # the smallest development fractions; with the ridge prior it does not (every
+  # grid cell finite, 2026-09-30, as under the log-F(2) prior before it), which
+  # is what makes it safe to keep here.
+  list(f = logscore,  vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 0.1),
+  list(f = cstat,     vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 1.2),
+  list(f = mean_cal,  vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 0.1),
+  list(f = log_oe,    vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 0.1),
+  list(f = cal_slope, vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 6.5),
+  list(f = ici_ns,    vm = "bootstrap", n = N_SIM, ng = N_SIM_GRID_BOOT, cost = 21),
+  list(f = cstar,     vm = "bootstrap", n = N_SIM, ng = N_SIM_GRID_BOOT, cost = 0.4),
+  list(f = dnb_z,     vm = "metric",    n = N_SIM, ng = N_SIM_GRID, cost = 0.3))
+
+# Canonical display order, matching Table 1 of the manuscript. It has to be
+# stated explicitly: the grid returns rows in whatever order the load-balanced
+# tasks completed, and the task list is deliberately sorted by cost, so nothing
+# downstream can recover the intended order by itself. The NB labels stay at
+# the end so that a grid computed before dNB replaced NB can still be reused
+# (Figure 2 then shows NB); a grid re-run produces dNB instead.
+METRIC_ORDER <- c("Brier", "log score", "C statistic", "mean cal", "log(O/E)",
+                  "cal slope", "ICI", "C*", "dNB(0.02)", "dNB(0.05)", "dNB(0.10)",
+                  "NB(0.02)", "NB(0.05)", "NB(0.10)")
+```
+
+`var_fixed` is what current practice reports: the metric's own variance
+evaluated at the posterior mean, with the model held fixed. It is shown beside
+`S` because the two answer the same question and should be close; any gap is the
+effect of averaging that variance over `p(theta)` rather than evaluating it at a
+point.
+
+```{r run}
+# The mc_metric objects are kept, not only their summary rows: the nested
+# reference below reuses their theta draws and per-draw values.
+runs <- lapply(SPEC, function(s) {
+  # vcov = NULL is the conventional analysis: same function, same route, model
+  # held at its point estimate. Every metric therefore gets one definition of
+  # the validation component -- previously ICI and C* took theirs from the
+  # metric's own internal bootstrap while the rest used an analytic formula.
+  cv <- mc_metric(coef(m), NULL,    Xv, yv, metric = s$f, n_sim = s$n,
+                  var_method = s$vm)
+  mg <- mc_metric(coef(m), vcov(m), Xv, yv, metric = s$f, n_sim = s$n,
+                  var_method = s$vm)
+  row <- data.frame(
+             metric    = mg$component,
+             est_conv  = cv$estimate,          # the plug-in
+             lo_conv   = cv$lo, hi_conv = cv$hi,
+             var_fixed = cv$var_sample,
+             estimate  = mg$estimate,          # mean over draws
+             lo        = mg$lo, hi = mg$hi,
+             # kept beside the reported Wald bounds so the adequacy of the
+             # normal approximation can be checked without a rerun
+             lo_exact  = mg$lo_exact, hi_exact = mg$hi_exact,
+             M         = mg$var_model,
+             S         = mg$var_sample,
+             T         = mg$var_total,
+             FSI       = mg$fsi,
+             # Monte Carlo SE of M^2 = 1 - FSI, from resampling the draws
+             mcse_M2   = m2_mcse(mg, MCSE_B),
+             n_sim     = s$n,
+             route     = s$vm,
+             row.names = NULL)
+  list(row = row, mg = mg)
+})
+res <- do.call(rbind, lapply(runs, `[[`, "row"))
+# Reported, not enforced here: the manuscript stops on it, so a failing run is
+# still saved and can be inspected.
+if (any(res$mcse_M2 > MCSE_TOL))
+  message("Monte Carlo SE of M^2 above tolerance for: ",
+          paste(res$metric[res$mcse_M2 > MCSE_TOL], collapse = ", "))
+
+kable(data.frame(
+  Metric         = res$metric,
+  `Conv est`     = sprintf("%.4f", res$est_conv),
+  `Conv 95%`     = sprintf("(%.4f, %.4f)", res$lo_conv, res$hi_conv),
+  `Marg est`     = sprintf("%.4f", res$estimate),
+  `Marg 95%`     = sprintf("(%.4f, %.4f)", res$lo, res$hi),
+  M              = sprintf("%.2e", res$M),
+  S              = sprintf("%.2e", res$S),
+  FSI            = sprintf("%.3f", res$FSI),
+  check.names = FALSE), align = "lcccccc")
+```
+
+## Calibration figure
+
+Two panels on the same pairing: the conventional flexible calibration plot, and
+the same curve with the decomposition shaded. Written to
+`figures/cal_two_panel.pdf`, which the manuscript includes.
+
+The curve is a logistic regression of the outcome on a natural spline in the
+predicted risk (`ns()`), read at each sample's own 5th-95th percentiles of
+predicted risk (see `cal_smooth()`): the miscalibration there, g(z) - z, is what
+ICI averages, so the plot decomposes the way ICI does.
+`checks/standalone_compound_calplot.R` reproduces it from scratch.
+
+```{r calfig, results = "hide"}
+dir.create(FIG_DIR, showWarnings = FALSE)
+CAL_NSIM  <- 2000
+# 4, as in ici(), so the figure and the ICI of Table 2 and the grid use the same
+# smoother.
+CAL_DF    <- 4
+CAL_PROBS <- seq(0.05, 0.95, by = 0.01)   # 91 reading points
+
+# cairo_pdf, not pdf(): the legend carries Greek, and the base pdf() device
+# writes it in the Symbol font WITHOUT embedding it, so the sigma silently
+# disappears on any system that lacks that font. cairo embeds what it uses.
+cairo_pdf(file.path(FIG_DIR, "cal_two_panel.pdf"), width = 9.4, height = 4.9)
+op <- par(mfrow = c(1, 2), mar = c(4.2, 4.3, 2.6, 1), pty = "s")   # square panels
+
+# left: the conventional plot, the model held at its point estimate, with its
+# band from the SAME paired bootstrap the right panel uses (vcov = NULL: every
+# draw is beta_hat, so only the resampling varies). The two blue bands are then
+# one quantity, the validation component, and the only difference between the
+# panels is the model component. The smoother's own standard errors
+# (cal_smooth(var = TRUE)) are not used: they condition on the predicted risks
+# and assume the spline model is right, so they differ from the right panel's
+# blue band, most at the sparse low-risk end.
+.cal_metric <- function(pi, y, var = FALSE, ref = NULL)
+  cal_smooth(pi, y, var, ref, df = CAL_DF, probs = CAL_PROBS)
+cvb <- mc_metric(coef(m), NULL, Xv, yv, metric = .cal_metric, n_sim = CAL_NSIM,
+                 var_method = "bootstrap")
+zg  <- attr(cvb, "cal")$z; zc <- qnorm(0.975)
+est <- cvb$estimate_plugin                     # g - z, on the probability scale
+# to observed risk: drawn as z + (g - z) and clipped to [0, 1]
+.cal_y <- function(e) pmin(pmax(zg + e, 0), 1)
+lo  <- .cal_y(est - zc * sqrt(cvb$var_sample))
+hi  <- .cal_y(est + zc * sqrt(cvb$var_sample))
+# The same limits on both axes of both panels. With square panels (pty = "s")
+# and xaxs = yaxs = "i", equal limits put the identity line at 45 degrees; and
+# one scale for both panels, since with each scaled to its own band the widening
+# on the right would read as smaller than it is. The cap is a round 0.2, just
+# below the 95th percentile of predicted risk (0.204), so the axes carry no
+# empty strip; what lies above it -- the last sliver of the curve, and the top
+# of the compound band at the high-risk end -- is clipped at the panel edge.
+CAL_LIM <- c(0, 0.2)
+
+# --- distribution of predicted risk, along the bottom of each panel ---------
+# OFF by default. Left would carry the plug-in risks, the fixed set of n
+# numbers standard software plots; right the COMPOUND distribution, the mixture
+# over draws of theta, since each patient's predicted risk is itself uncertain.
+# That mixture IS wider, but on GUSTO only by a factor of 1.07 in SD, and
+# almost none of it is the mean moving with theta (0.8% of the variance) -- it
+# is that the spread across patients is larger at a typical drawn theta than at
+# beta_hat, since E[beta' C_x beta] = beta_hat' C_x beta_hat + tr(C_x Sigma).
+# Too subtle to be worth the vertical space here, but the margin grows with the
+# development sample's uncertainty, so the code stays.
+CAL_DENS <- FALSE
+CAL_DN   <- 512L
+CAL_DSUB <- 300L                    # draws entering the mixture; plenty visually
+
+.dplug <- .dc <- CAL_DSCALE <- NULL
+if (CAL_DENS) {
+  # the mixture as the average of per-draw densities on one grid: exact, and a
+  # fraction of the cost of holding the n x N pooled values. One shared
+  # bandwidth throughout, so any widening is a property of the distribution
+  # rather than of the smoothing.
+  .xr <- range(zg)
+  .dk <- stats::density(pi_hat, from = .xr[1], to = .xr[2], n = CAL_DN)
+  .bd <- .beta_draws(coef(m), as.matrix(vcov(m)), CAL_NSIM)
+  .pf <- .pred_fun()
+  .jj <- round(seq(1, CAL_NSIM, length.out = min(CAL_DSUB, CAL_NSIM)))
+  .pm <- vapply(.jj, function(j) .pf(.bd[j, ], Xv), numeric(nrow(Xv)))
+  .dc <- list(x = .dk$x,
+              y = rowMeans(vapply(seq_along(.jj), function(k)
+                stats::density(.pm[, k], from = .xr[1], to = .xr[2],
+                               n = CAL_DN, bw = .dk$bw)$y, numeric(CAL_DN))))
+  .dplug <- list(x = .dk$x, y = .dk$y)
+  # one scale for both panels; normalising each to its own peak would hide the
+  # difference the right panel exists to show
+  CAL_DSCALE <- max(.dplug$y, .dc$y)
+  message(sprintf("predicted risk: sd plug-in %.5f, compound %.5f (x%.3f)",
+                  stats::sd(pi_hat),
+                  sqrt(mean(apply(.pm, 2, stats::var)) +
+                         stats::var(colMeans(.pm))),
+                  sqrt(mean(apply(.pm, 2, stats::var)) +
+                         stats::var(colMeans(.pm))) / stats::sd(pi_hat)))
+}
+
+# (the density lane, when on, adds space below the data region, so with it the
+# panels are no longer at 45 degrees)
+.lane <- if (CAL_DENS) FSI_DENS_FRAC * diff(CAL_LIM) else 0
+plot(NA, xlim = CAL_LIM, ylim = c(CAL_LIM[1] - .lane, CAL_LIM[2]),
+     xaxs = "i", yaxs = "i", xlab = "Predicted risk", ylab = "Observed risk",
+     yaxt = if (CAL_DENS) "n" else "s", main = "Conventional")
+if (CAL_DENS) {
+  .tk <- pretty(CAL_LIM)
+  axis(2, at = .tk[.tk >= CAL_LIM[1] & .tk <= CAL_LIM[2]])
+  .cal_dens_lane(.dplug, CAL_LIM[1], .lane, CAL_DSCALE)
+}
+# the conventional band IS the validation component, so it takes the V colour --
+# the reader can then see directly that the right panel's blue core is the same
+# quantity and the orange wings are what the decomposition adds
+polygon(c(zg, rev(zg)), c(lo, rev(hi)), border = NA,
+        col = adjustcolor(FSI_COL_S, FSI_ALPHA))
+# identity line on top of the band, with a white underlay, matching
+# .draw_cal_smooth: under a solid fill it would otherwise be invisible
+abline(0, 1, col = "white", lwd = 2.6)
+abline(0, 1, col = "grey25", lty = 2, lwd = 1.1)
+lines(zg, .cal_y(est), lwd = 2, col = "grey20")
+# no legend on this panel: it has a single band, and naming it invites the
+# reader to compare a one-item key against the two-item key on the right
+
+# right: same curve, bands from the decomposition
+.rg <- cal_plot(coef(m), vcov(m), Xv, yv, n_sim = CAL_NSIM,
+                df = CAL_DF, probs = CAL_PROBS,
+                xlim = CAL_LIM, ylim = CAL_LIM, yaxs = "i",
+                dens = .dc, dens_scale = CAL_DSCALE, main = "Compound")
+par(op); dev.off()
+# how much of the compound band the cap clips, for the record
+.up <- .cal_y(.rg$estimate_plugin + zc * sqrt(.rg$var_total))
+if (any(.up > CAL_LIM[2]))
+  message(sprintf("compound band clipped at %.2f for predicted risk above %.3f (its top: %.3f)",
+                  CAL_LIM[2], min(zg[.up > CAL_LIM[2]]), max(.up)))
+```
+
+## Sample-size grid
+
+This part splits the **whole** cohort, not the two regions used above, into
+random halves for development and validation. The two halves are exchangeable, so
+the model is correctly specified in the validation half and any model component
+that appears is estimation uncertainty in `theta` alone --- nothing can be
+attributed to incompatibility between the samples. That is the setting in which
+the behaviour of the strictly proper scoring rules is a statement about the
+scoring rules rather than about GUSTO.
+
+Each replicate draws its own split, and within a split the rows
+are permuted once so that each fraction takes a prefix: the 8% sample contains
+the 2% sample. Nesting keeps a row of the grid smooth, and averaging over
+replicates supplies the independent variation that nesting removes.
+
+```{r gridfns}
+# One task = (design, replicate, dev fraction, val fraction, metric). Tasks are
+# fully independent, which is what makes the grid parallel: 4 x 4 x 8 x N_REP
+# per design, load-balanced over the workers. The development posteriors are
+# fitted once per (design, replicate, dev fraction) in the master and shipped to
+# the workers, so no task refits a model.
+
+# Deterministic per-task seed: results do not depend on how tasks happen to be
+# scheduled, so a serial run and a 10-core run give identical numbers.
+.task_seed <- function(di, rep, fdi, fvi, mi)
+  as.integer(1e6 + di * 1e5 + rep * 1e3 + fdi * 100 + fvi * 10 + mi)
+
+# Fits at the smallest development fractions can fail (separation, or too few
+# events for the eight parameters). A failed fit yields NULL and is counted
+# rather than silently dropped.
+.fit_post <- function(dat, formula, prior)
+  tryCatch(
+    suppressWarnings(
+      posterior(bpmfit(formula, data = dat, family = binomial(),
+                       prior = prior))),
+    error = function(e) NULL)
+
+.run_task <- function(tk) {
+  set.seed(tk$seed)
+  po <- POST[[tk$design]][[tk$rep]][[tk$fdi]]
+  if (is.null(po)) return(NULL)
+  iv <- IDX[[tk$design]][[tk$rep]]$val
+  v  <- D[iv[seq_len(round(tk$fv * length(iv)))], , drop = FALSE]
+  mf <- model.frame(GUSTO_FM, v)
+  s  <- SPEC[[tk$mi]]
+  r  <- mc_metric(po$coef, po$vcov, model.matrix(GUSTO_FM, mf),
+                  model.response(mf), metric = s$f,
+                  n_sim = s$ng, var_method = s$vm)
+  # within-run Monte Carlo SE of M^2. It draws from the RNG only AFTER
+  # mc_metric(), so the decomposition itself is unchanged by adding it.
+  r$mcse_M2 <- m2_mcse(r, MCSE_B_GRID)
+  data.frame(design = tk$design, rep = tk$rep, dev = tk$fd, val = tk$fv,
+             n_dev = po$n, n_val = nrow(v), max_sd = po$max_sd, r,
+             stringsAsFactors = FALSE, row.names = NULL)
+}
+
+# Returns per-replicate rows; aggregation over replicates happens afterwards.
+fsi_grid_par <- function(d, designs, spec, fracs_dev, fracs_val,
+                         n_rep, n_cores, formula, prior) {
+  IDX <- POST <- setNames(vector("list", length(designs)), names(designs))
+  for (di in seq_along(designs)) {
+    dn <- names(designs)[di]
+    IDX[[dn]]  <- vector("list", n_rep)
+    POST[[dn]] <- vector("list", n_rep)
+    for (r in seq_len(n_rep)) {
+      set.seed(.task_seed(di, r, 0, 0, 0))
+      IDX[[dn]][[r]]  <- designs[[dn]]$split(d)
+      id <- IDX[[dn]][[r]]$dev
+      POST[[dn]][[r]] <- lapply(fracs_dev, function(fd) {
+        sub <- d[id[seq_len(round(fd * length(id)))], , drop = FALSE]
+        p   <- .fit_post(sub, formula, prior)
+        if (is.null(p)) NULL
+        else list(coef = coef(p), vcov = vcov(p), n = nrow(sub),
+                  max_sd = max(sqrt(diag(vcov(p)))))
+      })
+    }
+  }
+
+  tasks <- list()
+  for (di in seq_along(designs)) for (r in seq_len(n_rep))
+    for (fdi in seq_along(fracs_dev)) for (fvi in seq_along(fracs_val))
+      for (mi in seq_along(spec))
+        tasks[[length(tasks) + 1L]] <- list(
+          design = names(designs)[di], rep = r,
+          fd = fracs_dev[fdi], fv = fracs_val[fvi], fdi = fdi, mi = mi,
+          seed = .task_seed(di, r, fdi, fvi, mi),
+          cost = spec[[mi]]$cost * fracs_val[fvi])
+  tasks <- tasks[order(vapply(tasks, function(x) -x$cost, 0))]  # dear first
+
+  # ICI_SMOOTHER and NB_Z are free variables of the SPEC closures: a closure
+  # ships to a worker without the master's global environment, so they have to
+  # travel explicitly or the worker fails to find them.
+  env <- list(D = d, POST = POST, IDX = IDX, SPEC = spec,
+              GUSTO_FM = formula, .run_task = .run_task,
+              ICI_SMOOTHER = ICI_SMOOTHER, NB_Z = NB_Z,
+              MCSE_B_GRID = MCSE_B_GRID)
+  if (n_cores <= 1) {
+    list2env(env, envir = globalenv())
+    out <- lapply(tasks, .run_task)
+  } else {
+    cl <- parallel::makePSOCKcluster(n_cores)
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+    parallel::clusterEvalQ(cl, {
+      Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1")
+      suppressMessages({ library(bayespred); library(predtools) })
+      source("core.R"); NULL
+    })
+    parallel::clusterExport(cl, names(env), envir = list2env(env))
+    # Pass `.run_task` itself, never a wrapper closure: a closure created inside
+    # this function carries its enclosing frame -- the data, POST, IDX and the
+    # task list -- and would be re-serialised to the workers on every chunk,
+    # which costs more than the parallelism saves.
+    # chunk.size = 1 is essential: parLapplyLB otherwise defaults to one chunk
+    # per worker, which is static scheduling, and with the cost-descending sort
+    # above it would hand every expensive task to the first worker.
+    out <- parallel::parLapplyLB(cl, tasks, .run_task, chunk.size = 1)
+  }
+  n_fail <- sum(vapply(out, is.null, TRUE))
+  if (n_fail) message(sprintf("%d of %d tasks dropped (development fit failed)",
+                              n_fail, length(tasks)))
+  do.call(rbind, out)
+}
+
+# Average M and S over replicates, then form FSI from the averages. FSI is a
+# ratio, so the mean of the per-replicate ratios would not be the same thing --
+# and the two disagree most in exactly the small-M cells of interest. The
+# across-replicate spread of FSI is kept as `fsi_sd`: it is how much the answer
+# depends on which split was drawn, which a single-split grid cannot show.
+agg_grid <- function(g) {
+  k <- interaction(g$design, g$dev, g$val, g$component, drop = TRUE)
+  do.call(rbind, lapply(split(g, k), function(x) {
+    M <- mean(x$var_model); S <- mean(x$var_sample)
+    # The cell's M^2 = mean(M_r) / mean(T_r) is the T-weighted mean of the
+    # per-replicate M^2_r, so its within-run Monte Carlo SE is
+    # sqrt(sum(w_r^2 SE_r^2)), w_r = T_r / sum(T_r) -- sqrt(mean(SE^2)/R) at
+    # equal weights. Split-to-split variation is not in it; fsi_sd carries that.
+    w <- x$var_total / sum(x$var_total)
+    mc <- if (is.null(x$mcse_M2)) NA_real_ else sqrt(sum(w^2 * x$mcse_M2^2))
+    data.frame(design = x$design[1], dev = x$dev[1], val = x$val[1],
+               n_dev = round(mean(x$n_dev)), n_val = round(mean(x$n_val)),
+               component = x$component[1], estimate = mean(x$estimate),
+               var_sample = S, var_model = M, var_total = M + S,
+               fsi = S / (M + S), fsi_sd = stats::sd(x$fsi), mcse_cell = mc,
+               max_sd = max(x$max_sd),
+               n_rep = nrow(x), stringsAsFactors = FALSE, row.names = NULL)
+  }))
+}
+
+# One disc: the sector of angle 2*pi*frac is the model component, the remainder
+# the validation component. Colours come from the shared palette so that rust
+# means M and blue means S in every exhibit -- the calibration figure uses the
+# same two, and previously this disc had them inverted (blue sector on grey).
+.disc <- function(x, y, r, frac, fill = FSI_COL_M, rest = FSI_COL_S,
+                  alpha = FSI_ALPHA) {
+  # Two ADJACENT wedges, not a sector painted over a whole circle. The old form
+  # was fine while the fills were opaque, but under alpha the sector would
+  # composite with the disc beneath it and come out a third colour that means
+  # nothing. Drawn edge to edge, each wedge shows its own colour.
+  wedge <- function(a0, a1, col) {
+    k <- max(3L, round(360 * abs(a1 - a0) / (2 * pi)))
+    a <- seq(a0, a1, length.out = k)
+    polygon(c(x, x + r * cos(a)), c(y, y + r * sin(a)),
+            col = adjustcolor(col, alpha), border = NA)
+  }
+  top <- pi / 2
+  if (frac > 0)  wedge(top, top - 2 * pi * frac, fill)
+  if (frac < 1)  wedge(top - 2 * pi * frac, top - 2 * pi, rest)
+  th <- seq(0, 2 * pi, length.out = 361)
+  polygon(x + r * cos(th), y + r * sin(th), border = "grey40", lwd = 0.6)
+}
+
+# Circle AREA is proportional to T within a panel, so the radius goes as
+# sqrt(T); sizes are comparable across cells of one metric but not between
+# metrics. The shaded sector is M^2 = sigma^2_M / sigma^2_T, the MODEL share --
+# the collector stores `fsi` = sigma^2_S / sigma^2_T, so the sector is its
+# complement. Shading the
+# model share rather than the validation share means a fuller wedge reads as more
+# model uncertainty, which is the quantity the paper is about.
+# DEVELOPMENT runs along the horizontal axis (ticks at the TOP), left to right,
+# VALIDATION down the vertical one (ticks at the LEFT), top to bottom: both
+# start small at the top-left corner and the largest cell is bottom-right,
+# which is where the eye ends up rather than where it has to hunt. In the
+# master the sample sizes are the
+# same in every panel, so `show_x` / `show_y` suppress them everywhere except
+# the outer row and column: repeating one identical ruler eleven times is
+# clutter. The margins do NOT change with them -- every panel keeps the same
+# plotting region, because asp = 1 sets the scale from that region and unequal
+# margins would silently draw the discs of one row smaller than another's.
+#
+# Layout of the master, in one place: the panel margins (shared by the key
+# panel, so it fills its cell identically), the outer margin above the first
+# row, which holds the development ruler and the axis title, and the page
+# height. The height is what the margins leave for four square rows: if the
+# margins shrink and the page does not, asp = 1 only re-centres the discs and
+# the white space moves inside the panels instead of going away.
+FSI_MAR_COMPACT <- c(1.3, 2.6, 0.4, 0.6)       # bottom, left, top, right (lines)
+# 4.0 and 2.0 (were 5.2 and 3.2, 2026-11-01): the ruler is one line of n now
+# that the fractions are gone, and the 1.2 lines it freed come off the height.
+FSI_OMA_TOP     <- 4.0                         # ruler + "Development sample size"
+FSI_TITLE_LINE  <- 2.0
+# inches, at 7.5 wide. 8.25 (was 9.0 to 2026-10-21, then 8.5 to 2026-11-01) so
+# that figure, caption and note fit on one manuscript page without overprinting
+# the folio.
+FSI_MASTER_H    <- 8.25
+# Panel labels where the display name differs from the metric's key (the key
+# stays in the collector, the grid and every table that is merged on it).
+FSI_LABEL <- c("C statistic" = "c-statistic", "mean cal" = "mean calibration",
+               "cal slope" = "calibration slope")
+plot_fsi_grid <- function(g, component = g$component[1], compact = FALSE,
+                          fill = FSI_COL_M, rest = FSI_COL_S,
+                          show_x = TRUE, show_y = TRUE) {
+  g  <- g[g$component == component, ]
+  fx <- sort(unique(g$dev)); fy <- sort(unique(g$val))
+  # row position of each validation fraction: the smallest on top
+  yat <- length(fy) + 1 - seq_along(fy)
+  # 0.35, not 0.40: the M^2 value is printed in the gap between vertically
+  # adjacent discs, and that gap is 1 - 2*rad. Shrinking the radius slightly
+  # buys the room to set the number at a legible size, and costs nothing --
+  # only RELATIVE area carries meaning within a panel.
+  rad <- 0.35 * sqrt(g$var_total / max(g$var_total))
+  cx  <- if (compact) 0.85 else 1
+
+  # Top margin now holds only the ruler, since the metric name has moved to the
+  # foot of the panel; the space that frees goes to the discs, because asp = 1
+  # takes its scale from the plotting region and height is the limiting side.
+  # compact (the master): a top margin just clear of the discs. Only the first
+  # row carries the development ruler, and it sits in the outer margin master()
+  # reserves above that row (xpd = NA), so every other row would otherwise carry
+  # an empty band the height of the ruler.
+  par(mar = if (compact) FSI_MAR_COMPACT else c(5.8, 4.5, 2.4, 1))
+  plot(NA, xlim = c(0.4, length(fx) + 0.6), ylim = c(0.4, length(fy) + 0.6),
+       asp = 1, axes = FALSE, xlab = "", ylab = "")
+
+  # Margin labels: the sample size n of each column and row. The fractions of
+  # the half that produced them are left to the text: it is n that the reader
+  # needs. n is read off the grid, not recomputed
+  # from the fraction, because the two halves need not be exactly the same
+  # size. Drawn with text() in user coordinates rather
+  # than axis(), so that xpd = NA lets the top row and first column use the
+  # outer margin that master() reserves for them. No tick marks: each label
+  # sits directly over its column or beside its row. Bare numbers, no "n =":
+  # the axis titles already say these are sample sizes.
+  .nlab <- function(f, fcol, ncol) {
+    stopifnot(all(tapply(g[[ncol]], g[[fcol]],
+                         function(v) length(unique(v))) == 1L))
+    format(g[[ncol]][match(f, g[[fcol]])], big.mark = ",", trim = TRUE)
+  }
+  u  <- par("usr")
+  cn <- 1.15 * cx
+  if (show_x)                        # read left to right: first is the leftmost
+    text(seq_along(fx), u[4] + 0.06, .nlab(fx, "dev", "n_dev"),
+         adj = c(0.5, 0), cex = cn, xpd = NA)
+  if (show_y)                        # read top down: first is the smallest
+    text(u[1] - 0.06, yat, .nlab(fy, "val", "n_val"),
+         adj = c(1, 0.5), cex = cn, xpd = NA)
+  # the metric name sits BELOW the panel, spelled as in the manuscript's Table 2
+  # (FSI_LABEL); dNB with a Greek Delta (cairo devices render it)
+  lab <- if (component %in% names(FSI_LABEL)) FSI_LABEL[[component]] else component
+  mtext(sub("^dNB", "ΔNB", lab), side = 1,
+        line = if (compact) 0.6 else 4.3, cex = 1.0 * cx)
+  if (!compact) {
+    title(xlab = "Development sample size", ylab = "Validation sample size")
+    legend("bottom", horiz = TRUE, bty = "n", inset = -0.30, cex = 0.8,
+           fill = adjustcolor(c(fill, rest), FSI_ALPHA), border = NA,
+           legend = c("Model (prediction) uncertainty",
+                      "Validation (sampling) uncertainty"))
+  }
+  # The number beneath each disc is M^2 in per cent. The top-left disc of every
+  # panel says so ("M^2 = 12.3%"), so a reader need not find the key to know
+  # what the numbers are; the rest stay bare.
+  for (i in seq_len(nrow(g))) {
+    xi <- match(g$dev[i], fx); yi <- yat[match(g$val[i], fy)]
+    u_m <- 1 - g$fsi[i]                       # model share
+    .disc(xi, yi, rad[i], u_m, fill = fill, rest = rest)
+    v   <- sprintf("%.1f", 100 * u_m)
+    lab <- if (g$dev[i] == fx[1] && g$val[i] == fy[1])
+      bquote(M^2 == .(paste0(v, "%"))) else v
+    text(xi, yi - 0.47, lab, cex = 1.0 * cx, col = "grey25")
+  }
+  invisible(g)
+}
+
+# Eleven metrics in three columns leave one cell of the 4 x 3 master free. The
+# key goes there rather than into the caption, so a reader who lands on the
+# figure gets the two colours, the area convention and the meaning of the
+# printed number without leaving it. Text only: an example disc here would be
+# a twelfth object competing with the eleven real ones, and the rules below
+# name what the panels already show.
+key_fsi_panel <- function(fill = FSI_COL_M, rest = FSI_COL_S, cx = 0.85,
+                          n = 4) {
+  # same margins as a real panel, so the key occupies its cell identically and
+  # its caption lands on the same baseline as the metric names
+  par(mar = FSI_MAR_COMPACT)
+  plot(NA, xlim = c(0.4, n + 0.6), ylim = c(0.4, n + 0.6), asp = 1,
+       axes = FALSE, xlab = "", ylab = "")
+  # (no title under the key: its content speaks for itself)
+  # par("usr"), not xlim/ylim: asp = 1 expands whichever axis is not limiting
+  u <- par("usr")
+
+  # One legend, five entries: the two colour keys, a blank spacer, then the two
+  # reading rules. Entries with fill = NA draw no swatch (border = NA, so the
+  # empty rectangle is invisible too) but keep the labels on one left edge,
+  # which a separate run of text() calls would not. xjust/yjust centre the box
+  # in the cell while its labels stay left-aligned inside it. The sector rule
+  # is not repeated here: the caption already states it.
+  legend(x = mean(u[1:2]), y = mean(u[3:4]), xjust = 0.5, yjust = 0.5,
+         legend = c(expression(area %prop% sigma[M]^2),
+                    expression(area %prop% sigma[V]^2),
+                    expression(""),
+                    expression("total disc area" %prop% sigma[T]^2),
+                    expression("printed value:" ~ M^2 * ", %")),
+         fill = c(adjustcolor(c(fill, rest), FSI_ALPHA), NA, NA, NA),
+         border = NA, bty = "n",
+         cex = 1.35 * cx, x.intersp = 0.5, y.intersp = 1.25)
+  invisible(NULL)
+}
+```
+
+The design's `split` returns the row indices of the development and validation
+halves, already permuted, for one replicate. The RNG is seeded by the caller, so
+each replicate draws a fresh split.
+
+```{r designs}
+DESIGNS <- list(
+  random = list(
+    label = "random half split (exchangeable)",
+    fill  = "#2C6E8E",                   # blue: the main, exchangeable design
+    split = function(d) {
+      i <- sample.int(nrow(d)); h <- floor(nrow(d) / 2)
+      list(dev = i[seq_len(h)], val = i[h + seq_len(nrow(d) - h)])
+    }))
+```
+
+```{r grid}
+if (RUN_GRID) {
+  t_grid <- system.time(
+    grid_raw <- fsi_grid_par(d, DESIGNS[GRID_RUN], SPEC, GRID_FRAC, GRID_FRAC,
+                             n_rep = N_REP, n_cores = N_CORES,
+                             formula = GUSTO_FM, prior = GRID_PRIOR))
+  grid <- agg_grid(grid_raw)
+  message(sprintf("grid: %.0f s on %d core(s), %d replicates",
+                  t_grid[["elapsed"]], N_CORES, N_REP))
+} else {
+  # Reuse the grid already saved. Everything downstream -- the summary tables,
+  # the figures and the collector -- then carries the previous grid unchanged,
+  # so the saved file never ends up with a grid missing.
+  if (!file.exists("gusto_collector.rds"))
+    stop("RUN_GRID = FALSE needs an existing gusto_collector.rds to reuse")
+  .prev    <- readRDS("gusto_collector.rds")
+  grid     <- .prev$grid
+  grid_raw <- .prev$grid_raw
+  t_grid   <- c(elapsed = NA_real_)
+  message("grid REUSED from gusto_collector.rds (built ", .prev$meta$built, ")")
+}
+
+kable(do.call(rbind, lapply(GRID_RUN, function(dn) {
+  s  <- DESIGNS[[dn]]$split(d)
+  hd <- d[s$dev, ]; hv <- d[s$val, ]
+  data.frame(design = DESIGNS[[dn]]$label,
+             n_dev = nrow(hd), ev_dev = sum(hd$Y),
+             rate_dev = sprintf("%.2f%%", 100 * mean(hd$Y)),
+             n_val = nrow(hv), ev_val = sum(hv$Y),
+             rate_val = sprintf("%.2f%%", 100 * mean(hv$Y)))
+})), align = "lcccccc")
+
+# A component in the grid but not in METRIC_ORDER is a renaming and must fail.
+# A metric in METRIC_ORDER that a REUSED grid predates is only a stale file.
+stopifnot(length(setdiff(unique(grid_raw$component), METRIC_ORDER)) == 0)
+COMPONENTS <- METRIC_ORDER[METRIC_ORDER %in% unique(grid_raw$component)]
+if (!RUN_GRID && length(COMPONENTS) < length(METRIC_ORDER))
+  message("reused grid predates: ",
+          paste(setdiff(METRIC_ORDER, COMPONENTS), collapse = ", "))
+kable(do.call(rbind, lapply(GRID_RUN, function(dn) {
+  gs <- grid[grid$design == dn, ]
+  data.frame(design = dn, Metric = COMPONENTS,
+             `FSI min` = sprintf("%.3f", tapply(gs$fsi, gs$component, min)[COMPONENTS]),
+             `FSI max` = sprintf("%.3f", tapply(gs$fsi, gs$component, max)[COMPONENTS]),
+             `max SD` = sprintf("%.3f", tapply(gs$fsi_sd, gs$component, max)[COMPONENTS]),
+             check.names = FALSE, row.names = NULL)
+})), align = "llccc")
+```
+
+## Figures
+
+Individual panels go to `figures/fsi_<design>_<metric>.png`, and the 3 x 3
+master for each design to `figures/fsi_master_<design>.pdf`, which is what the
+manuscript includes.
+
+```{r figs, results = "hide"}
+dir.create(FIG_DIR, showWarnings = FALSE)
+slug <- function(x) tolower(gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", x)))
+
+master <- function(gs, label, fill = FSI_COL_M) {
+  nr <- ceiling(length(COMPONENTS) / 3)
+  # top and left outer margins hold the margin labels (fraction over n) as well
+  # as the two axis titles
+  op <- par(mfrow = c(nr, 3), oma = c(0.8, 5.4, FSI_OMA_TOP, 0.4))
+  # The fractions are identical in every panel, so they are drawn once at the
+  # margin: along the top row for development, down the first column for
+  # validation. `i` counts panels in the row-major order mfrow fills.
+  for (i in seq_along(COMPONENTS))
+    plot_fsi_grid(gs, COMPONENTS[i], compact = TRUE, fill = fill,
+                  show_x = i <= 3, show_y = (i - 1) %% 3 == 0)
+  # the cell the 3-column layout leaves over carries the key; with a metric
+  # count that is a multiple of three there is none and the key is dropped
+  if (nr * 3 > length(COMPONENTS))
+    key_fsi_panel(fill = fill, n = length(unique(gs$val)))
+  # cex here is relative to par("cex"), which mfrow has already dropped to 0.66
+  # for a layout this size, so 1.4 lands near a full-size label rather than
+  # merely matching the metric names
+  mtext("Development sample size", side = 3, outer = TRUE, line = FSI_TITLE_LINE, cex = 1.4)
+  mtext("Validation sample size", side = 2, outer = TRUE, line = 3.3, cex = 1.4)
+  par(op)
+}
+
+for (dn in GRID_RUN) {
+  # DESIGNS[[dn]]$fill is no longer used for the sector: colour now encodes the
+  # COMPONENT (rust = model, blue = validation sample), consistently with the
+  # calibration figure. The design is identified by the panel title instead.
+  gs <- grid[grid$design == dn, ]
+  for (cp in COMPONENTS) {
+    png(file.path(FIG_DIR, sprintf("fsi_%s_%s.png", dn, slug(cp))),
+        width = 5.6, height = 5.6, units = "in", res = 200)
+    plot_fsi_grid(gs, cp); dev.off()
+  }
+  cairo_pdf(file.path(FIG_DIR, sprintf("fsi_master_%s.pdf", dn)),
+            width = 7.5, height = FSI_MASTER_H)
+  master(gs, DESIGNS[[dn]]$label); dev.off()
+}
+```
+
+```{r master_show, fig.width = 7.5, fig.height = FSI_MASTER_H, dpi = 130, echo = FALSE}
+for (dn in GRID_RUN)
+  master(grid[grid$design == dn, ], DESIGNS[[dn]]$label)
+```
+
+## Saved for the manuscript
+
+## The two simplifications, measured
+
+Both algorithms rest on two substitutions: `Qhat(theta)` for `E_d(Q|theta)`, and
+a closed-form estimator for `Var_d(Q|theta)`. Drawing TWO independent bootstrap
+replicates per theta, rather than one, separates their errors.
+
+With `d_ij = Qtilde_ij - Q_i` for `j = 1, 2`, all at the same `theta^(i)`:
+
+- `E_theta[b]   = mean(dbar_i)`                   -- substitution 1, mean error
+- `S2_clean     = mean((d_i1 - d_i2)^2 / 2)`      -- within-draw, so `b` cancels
+- `Var_theta(b) = var(dbar_i) - S2_clean/2`       -- substitution 1, spread
+- `S2_1rep      = var(d_i1) = S2 + Var_theta(b)`  -- what Algorithm 2 returns
+- `S2_closed    = mean(V_i)`                      -- substitution 2
+
+`S2_clean` is free of `Var_theta(b)`, so it is the reference the closed form is
+checked against; with one replicate the two are not separately identified.
+
+Metrics that are means of per-observation contributions are exact for both
+substitutions, so every column is a null for them: they check the machinery and
+calibrate the Monte Carlo error carried by the rest.
+
+```{r bias}
+if (RUN_BIAS) {
+  set.seed(SEED_BIAS)
+  .B  <- .beta_draws(coef(m), as.matrix(vcov(m)), N_SIM)
+  .pf <- .pred_fun()
+  .nv <- length(yv)
+  bias <- do.call(rbind, lapply(SPEC, function(s) {
+    # the closed form is only requested where one exists: asking ICI or C* for
+    # var = TRUE would fire their internal bootstrap, which is not the point
+    closed <- s$vm == "metric"
+    k   <- nrow(s$f(pi_hat, yv, var = FALSE)); nms <- rownames(s$f(pi_hat, yv, var = FALSE))
+    Q   <- D1 <- D2 <- Vc <- matrix(NA_real_, N_SIM, k)
+    for (i in seq_len(N_SIM)) {
+      p_i <- .pf(.B[i, ], Xv)
+      r0  <- s$f(p_i, yv, var = closed)
+      Q[i, ] <- r0[, "est"]
+      if (closed) Vc[i, ] <- r0[, "var"]
+      j1 <- sample.int(.nv, replace = TRUE)
+      j2 <- sample.int(.nv, replace = TRUE)
+      D1[i, ] <- s$f(p_i[j1], yv[j1], var = FALSE)[, "est"] - Q[i, ]
+      D2[i, ] <- s$f(p_i[j2], yv[j2], var = FALSE)[, "est"] - Q[i, ]
+    }
+    dbar <- (D1 + D2) / 2
+    S2c  <- colMeans((D1 - D2)^2 / 2)
+    data.frame(metric    = nms,
+               estimate  = colMeans(Q),
+               M2        = apply(Q, 2, var),
+               bias      = colMeans(dbar),
+               se        = apply(dbar, 2, sd) / sqrt(N_SIM),
+               S2_clean  = S2c,
+               var_b     = apply(dbar, 2, var) - S2c / 2,
+               S2_1rep   = apply(D1, 2, var),
+               S2_closed = if (closed) colMeans(Vc) else rep(NA_real_, k),
+               n_sim     = N_SIM,
+               row.names = NULL)
+  }))
+  bias <- bias[match(METRIC_ORDER[METRIC_ORDER %in% bias$metric], bias$metric), ]
+} else {
+  .p <- if (file.exists("gusto_collector.rds")) readRDS("gusto_collector.rds")
+        else stop("RUN_BIAS = FALSE needs an existing gusto_collector.rds")
+  bias <- .p$bias
+}
+
+kable(data.frame(
+  Metric       = bias$metric,
+  Estimate     = sprintf("%.4g", bias$estimate),
+  Bias         = sprintf("%+.2e", bias$bias),
+  `Bias/SE`    = sprintf("%+.1f", bias$bias / bias$se),
+  `% of est`   = sprintf("%+.2f%%", 100 * bias$bias / abs(bias$estimate)),
+  `sd(b)/S`    = sprintf("%.1f%%", 100 * sqrt(pmax(bias$var_b, 0) / bias$S2_clean)),
+  # sigma^2_S / sigma^2_T, i.e. the VALIDATION share. These were headed `V2` under
+  # the old notation; under M/V that quantity is V^2.
+  `S2 (1 repl.)` = sprintf("%.3f", bias$S2_1rep  / (bias$M2 + bias$S2_1rep)),
+  `S2 (contrast)`= sprintf("%.3f", bias$S2_clean / (bias$M2 + bias$S2_clean)),
+  `closed/clean` = ifelse(is.na(bias$S2_closed), "--",
+                          sprintf("%.3f", bias$S2_closed / bias$S2_clean)),
+  check.names = FALSE), align = "lcccccccc")
+```
+
+## The nested reference
+
+The two-replicate diagnostic above measures the ingredients of the two
+simplifications. This section measures their effect on what the paper reports:
+Table 2 against the decomposition it approximates, computed without either
+simplification by nesting `N_GOLD_R` bootstrap replicates of the validation
+sample within each draw of theta. The draws are Table 2's own, taken from the
+`mc_metric` objects of the `run` chunk, so the reference and the reported numbers
+share their Monte Carlo error in theta and their difference measures the
+approximations alone.
+
+With `Ebar_i` and `s2_i` the mean and variance of the replicates at `theta^(i)`:
+
+- `sigma^2_V = mean(s2_i)`
+- `sigma^2_M = var(Ebar_i) - sigma^2_V / R` -- `var(Ebar_i)` also carries the
+  inner-loop error, which would otherwise inflate the reference's model component
+- `sigma^2_T = sigma^2_M + sigma^2_V`
+
+What each algorithm misses, with `b(theta) = E_d(Q|theta) - Qhat(theta)`:
+
+- Algorithm 1: `sigma^2_M` is short by `Var_theta(b) + 2 Cov_theta(Qhat, b)`, and
+  `sigma^2_V` is off by whatever the closed form misses
+- Algorithm 2: `sigma^2_T` is exact, and `Var_theta(b)` moves from M to V
+
+Monte Carlo SEs come from resampling the draws, which carries the error of the
+reference as well as that of the reported numbers.
+
+Table 2 uses each metric function's default variance design. For log(O/E) and the
+calibration slope, whose Table 1 closed forms are not the random-design ones, the
+other design is added as extra rows, on the same draws and against the same
+reference. Neither the estimates (hence `sigma^2_M`) nor the reference depend on
+the design, so only Algorithm 1's `sigma^2_V` changes and the nested loop is not
+rerun: the two rows of a metric differ by the variance formula alone.
+
+```{r gold}
+# One task = (metric, block of draws), seeded by task, so the result does not
+# depend on scheduling or on the number of cores.
+.gold_task <- function(tk) {
+  set.seed(tk$seed)
+  s  <- SPEC[[tk$mi]]
+  Bt <- GOLD_BETA[[tk$mi]]
+  n  <- length(YV)
+  m  <- do.call(rbind, lapply(tk$rows, function(i) {
+    p_i <- GOLD_PF(Bt[i, ], XV)
+    r_i <- matrix(vapply(seq_len(GOLD_R), function(r) {
+      j <- sample.int(n, replace = TRUE)
+      s$f(p_i[j], YV[j], var = FALSE)[, "est"]
+    }, numeric(tk$k)), nrow = tk$k)                # k x R, also when k = 1
+    c(rowMeans(r_i), apply(r_i, 1, stats::var))
+  }))
+  list(mi = tk$mi, rows = tk$rows,
+       Ebar = m[, seq_len(tk$k), drop = FALSE],
+       Vin  = m[, tk$k + seq_len(tk$k), drop = FALSE])
+}
+
+# Reference and reported components from the per-draw material, on the draws
+# indexed by `w`. The reported side mirrors mc_metric() line for line, so at the
+# identity it must reproduce Table 2 -- checked below.
+.gold_parts <- function(g, w = seq_len(nrow(g$Q))) {
+  N  <- length(w)
+  sV <- colMeans(g$Vin[w, , drop = FALSE])
+  sM <- apply(g$Ebar[w, , drop = FALSE], 2, stats::var) - sV / g$R
+  Q  <- g$Q[w, , drop = FALSE]
+  if (g$route == "metric") {                       # Algorithm 1
+    pM <- apply(Q, 2, stats::var)
+    pV <- colMeans(g$V[w, , drop = FALSE])
+  } else {                                         # Algorithm 2
+    D  <- g$D[w, , drop = FALSE]
+    pV <- apply(D, 2, stats::var)
+    pM <- pmax(apply(Q + D, 2, stats::var) - pV, 0)
+  }
+  cbind(sM_g = unname(sM), sV_g = unname(sV), sT_g = unname(sM + sV),
+        sM_p = unname(pM), sV_p = unname(pV), sT_p = unname(pM + pV))
+}
+
+.gold_stats <- function(x) {
+  M2g <- 100 * x[, "sM_g"] / x[, "sT_g"]
+  M2p <- 100 * x[, "sM_p"] / x[, "sT_p"]
+  cbind(M2_g = M2g, M2_p = M2p, dM2 = M2p - M2g,
+        rT = x[, "sT_p"] / x[, "sT_g"], rM = x[, "sM_p"] / x[, "sM_g"],
+        rV = x[, "sV_p"] / x[, "sV_g"])
+}
+
+if (RUN_GOLD) {
+  GOLD_BETA <- lapply(runs, function(r) attr(r$mg, "beta"))
+  GOLD_PF   <- .pred_fun()                         # as mc_metric builds it
+  # common random numbers or nothing: the first draw must reproduce Table 2's
+  for (mi in seq_along(SPEC)) {
+    q1 <- SPEC[[mi]]$f(GOLD_PF(GOLD_BETA[[mi]][1, ], Xv), yv, var = FALSE)[, "est"]
+    stopifnot(isTRUE(all.equal(unname(q1),
+                               unname(attr(runs[[mi]]$mg, "draws")[1, ]),
+                               tolerance = 1e-12)))
+  }
+
+  tasks <- list()
+  for (mi in seq_along(SPEC)) {
+    blk <- split(seq_len(nrow(GOLD_BETA[[mi]])),
+                 ceiling(seq_len(nrow(GOLD_BETA[[mi]])) / 50))
+    for (bi in seq_along(blk))
+      tasks[[length(tasks) + 1L]] <- list(
+        mi = mi, rows = blk[[bi]], k = ncol(attr(runs[[mi]]$mg, "draws")),
+        seed = as.integer(SEED_GOLD + 1000L * mi + bi), cost = SPEC[[mi]]$cost)
+  }
+  tasks <- tasks[order(vapply(tasks, function(x) -x$cost, 0))]  # dear first
+
+  # the same worker set-up as the grid, for the same reasons
+  env <- list(SPEC = SPEC, GOLD_BETA = GOLD_BETA, GOLD_PF = GOLD_PF,
+              XV = Xv, YV = yv, GOLD_R = N_GOLD_R, .gold_task = .gold_task,
+              ICI_SMOOTHER = ICI_SMOOTHER, NB_Z = NB_Z)
+  t_gold <- system.time({
+    if (N_CORES <= 1) {
+      list2env(env, envir = globalenv())
+      out <- lapply(tasks, .gold_task)
+    } else {
+      cl <- parallel::makePSOCKcluster(N_CORES)
+      parallel::clusterEvalQ(cl, {
+        Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1")
+        suppressMessages({ library(bayespred); library(predtools) })
+        source("core.R"); NULL
+      })
+      parallel::clusterExport(cl, names(env), envir = list2env(env))
+      out <- parallel::parLapplyLB(cl, tasks, .gold_task, chunk.size = 1)
+      parallel::stopCluster(cl)
+    }
+  })
+
+  gold_raw <- lapply(seq_along(SPEC), function(mi) {
+    got <- Filter(function(o) o$mi == mi, out)
+    got <- got[order(vapply(got, function(o) o$rows[1], 0))]
+    mg  <- runs[[mi]]$mg
+    stopifnot(identical(unlist(lapply(got, `[[`, "rows")),
+                        seq_len(nrow(attr(mg, "draws")))))
+    list(metric = mg$component, route = SPEC[[mi]]$vm, R = N_GOLD_R,
+         Q = attr(mg, "draws"), V = attr(mg, "vars"), D = attr(mg, "delta"),
+         Ebar = do.call(rbind, lapply(got, `[[`, "Ebar")),
+         Vin  = do.call(rbind, lapply(got, `[[`, "Vin")))
+  })
+  message(sprintf("nested reference: %.0f s on %d core(s), R = %d",
+                  t_gold[["elapsed"]], N_CORES, N_GOLD_R))
+} else {
+  .p <- if (file.exists("gusto_collector.rds")) readRDS("gusto_collector.rds")
+        else stop("RUN_GOLD = FALSE needs an existing gusto_collector.rds")
+  if (is.null(.p$gold_raw)) stop("the collector holds no nested reference")
+  gold_raw <- .p$gold_raw
+  t_gold   <- c(elapsed = .p$meta$gold_secs)
+}
+
+# The other variance design for log(O/E) and the calibration slope. Both designs
+# are read off the functions, so this is always the one the default is not.
+.dflt  <- function(f) eval(formals(f)$design)[1]
+.other <- function(f) { d <- eval(formals(f)$design); d[d != d[1]] }
+DESIGN_DEFAULT <- c(`mean cal` = .dflt(mean_cal), `log(O/E)` = .dflt(log_oe),
+                    `cal slope` = .dflt(calibration))
+GOLD_ALT <- list(
+  `log(O/E)`  = list(design = .other(log_oe),
+                     f = function(p, y, d) log_oe(p, y, design = d)),
+  `cal slope` = list(design = .other(calibration),
+                     f = function(p, y, d)
+                       calibration(p, y, design = d)[2, , drop = FALSE]))
+.pf_alt  <- .pred_fun()                              # as mc_metric builds it
+gold_alt <- lapply(names(GOLD_ALT), function(k) {
+  mi <- which(vapply(gold_raw, function(g) identical(g$metric, k), TRUE))
+  stopifnot(length(mi) == 1L)
+  g  <- gold_raw[[mi]]; a <- GOLD_ALT[[k]]
+  Bk <- attr(runs[[mi]]$mg, "beta")
+  r  <- t(vapply(seq_len(nrow(Bk)), function(i)
+          a$f(.pf_alt(Bk[i, ], Xv), yv, a$design)[1, c("est", "var")],
+          numeric(2)))
+  # the estimate does not depend on the design: it must be Table 2's, draw by draw
+  stopifnot(isTRUE(all.equal(unname(r[, 1]), unname(g$Q[, 1]), tolerance = 1e-12)))
+  g$V <- matrix(r[, 2], ncol = 1); g$design <- a$design
+  g
+})
+
+# The alternative rows come last, so the default rows' resamples, and hence
+# their SEs, are exactly what they were before the rows were added.
+set.seed(SEED_GOLD)
+gold <- do.call(rbind, lapply(c(gold_raw, gold_alt), function(g) {
+  N  <- nrow(g$Q)
+  pt <- .gold_parts(g)
+  bs <- replicate(N_GOLD_SE,
+                  .gold_stats(.gold_parts(g, sample.int(N, replace = TRUE))),
+                  simplify = "array")              # k x 6 x N_GOLD_SE
+  se <- apply(bs, c(1, 2), stats::sd)
+  alt <- !is.null(g$design)
+  # every other variance in Table 1 is random-design already: var(q)/n is the
+  # bootstrap variance of a mean, DeLong's is asymptotically, and ICI and C*
+  # are bootstrapped
+  des <- if (alt) g$design else
+    unname(ifelse(g$metric %in% names(DESIGN_DEFAULT),
+                  DESIGN_DEFAULT[g$metric], "random"))
+  data.frame(metric = g$metric, route = g$route, var_design = des, alt = alt,
+             n_sim = N, R = g$R, pt, .gold_stats(pt),
+             se_dM2 = se[, "dM2"], se_rT = se[, "rT"],
+             se_rM  = se[, "rM"],  se_rV = se[, "rV"], row.names = NULL)
+}))
+# the reported side must BE Table 2, or this is not a check of the paper's
+# numbers; with RUN_GOLD = FALSE this is also what catches a stale reference
+.d  <- !gold$alt
+.ix <- match(gold$metric[.d], res$metric)
+stopifnot(!anyNA(.ix),
+          isTRUE(all.equal(gold$sM_p[.d], res$M[.ix], tolerance = 1e-10)),
+          isTRUE(all.equal(gold$sV_p[.d], res$S[.ix], tolerance = 1e-10)),
+          isTRUE(all.equal(gold$sT_p[.d], res$T[.ix], tolerance = 1e-10)))
+# and the other design must leave sigma^2_M exactly where it was
+.a <- which(gold$alt)
+stopifnot(identical(gold$sM_p[.a], gold$sM_p[match(gold$metric[.a], gold$metric)]))
+gold <- gold[order(match(gold$metric, METRIC_ORDER), gold$alt), ]
+rownames(gold) <- NULL
+
+kable(data.frame(
+  Metric          = gold$metric,
+  Route           = ifelse(gold$route == "metric", "Alg 1", "Alg 2"),
+  Design          = ifelse(gold$alt, paste(gold$var_design, "(not Table 2)"),
+                           gold$var_design),
+  `T ratio`       = sprintf("%.3f (%.3f)", gold$rT, gold$se_rT),
+  `M ratio`       = sprintf("%.3f (%.3f)", gold$rM, gold$se_rM),
+  `V ratio`       = sprintf("%.3f (%.3f)", gold$rV, gold$se_rV),
+  `M2 reference`  = sprintf("%.1f%%", gold$M2_g),
+  `M2 algorithm`  = sprintf("%.1f%%", gold$M2_p),
+  `difference`    = sprintf("%+.2f (%.2f)", gold$dM2, gold$se_dM2),
+  check.names = FALSE), align = "lllcccccc")
+```
+
+```{r save}
+gusto_collector <- list(
+  table    = res,
+  bias     = bias,
+  gold     = gold,
+  gold_raw = gold_raw,
+  grid     = grid,
+  grid_raw = grid_raw,
+  meta  = list(
+    dev_region = DEV_REGION, val_region = VAL_REGION,
+    dev_group  = ifelse(dev$us[1], "US", "non-US"),
+    val_group  = ifelse(val$us[1], "US", "non-US"),
+    n_dev   = nrow(dev),  n_val   = nrow(val),
+    ev_dev  = sum(dev$Y), ev_val  = sum(yv),
+    # whole-cohort descriptives, so the manuscript can cite them inline rather
+    # than carrying static numbers that drift when the data handling changes
+    n_total  = nrow(d), ev_total = sum(d$Y),
+    rate_total = mean(d$Y),
+    n_region = length(unique(d$region)),
+    n_pred   = length(attr(stats::terms(GUSTO_FM), "term.labels")),
+    formula = paste(deparse(GUSTO_FM), collapse = " "),
+    # what was subtracted from each continuous predictor, so the manuscript
+    # can print an equation a reader could actually apply
+    centre = attr(d, "centre"),
+    coef    = coef(m),    vcov    = vcov(m),
+    nb_z    = NB_Z,       n_sim   = N_SIM,
+    ici_smoother = ICI_SMOOTHER,
+    prior        = switch(PRIOR$type,               # every fit, Table 2 and grid
+                          logf   = sprintf("log-F(%g)", PRIOR$m),
+                          bridge = "Bayesian ridge",
+                          stop("no label for prior type ", PRIOR$type)),
+    # software the results were produced with, so the paper can read the
+    # versions rather than restate them
+    versions     = c(R         = paste(R.version$major, R.version$minor, sep = "."),
+                     bayespred = paste(as.character(packageVersion("bayespred")),
+                                       packageDescription("bayespred")$RemoteSha),
+                     mgcv      = as.character(packageVersion("mgcv")),
+                     pROC      = as.character(packageVersion("pROC")),
+                     predtools = as.character(packageVersion("predtools"))),
+    # read off the functions rather than restated, so it cannot drift from
+    # what actually ran; Table 1's formulas have to match these
+    var_design   = vapply(list(`mean cal` = mean_cal, `log(O/E)` = log_oe,
+                               `cal slope` = calibration),
+                          function(f) eval(formals(f)$design)[1], ""),
+    grid_designs = GRID_RUN,
+    grid_labels  = vapply(DESIGNS[GRID_RUN], function(s) s$label, ""),
+    grid_frac    = GRID_FRAC, n_sim_grid = N_SIM_GRID,
+    n_sim_grid_boot = N_SIM_GRID_BOOT,
+    n_rep        = N_REP, n_cores = N_CORES,
+    grid_secs    = unname(t_grid[["elapsed"]]),
+    bias_seed    = SEED_BIAS,
+    mcse_tol     = MCSE_TOL, mcse_b = MCSE_B, mcse_b_grid = MCSE_B_GRID,
+    gold_seed    = SEED_GOLD, gold_r = N_GOLD_R, gold_se_b = N_GOLD_SE,
+    gold_secs    = unname(t_gold[["elapsed"]]),
+    built   = as.character(Sys.Date())))
+
+saveRDS(gusto_collector, "gusto_collector.rds")
+str(gusto_collector$meta, max.level = 1)
+```
+
+## Model coefficients
+
+```{r coefs}
+kable(data.frame(
+  term = names(coef(m)),
+  estimate = sprintf("%.4f", coef(m)),
+  SE = sprintf("%.4f", sqrt(diag(vcov(m))))),
+  align = "lcc")
+```
+
+## log(O/E) against its closed form
+
+The one metric where both components are analytic, so the Monte Carlo can be
+checked. Under the fixed design `S` agrees to machine precision by construction,
+since the metric's variance does not involve theta; under the random design it
+does, and the agreement is to first order. The `M` row is the real test, and it tests the
+delta method rather than the simulation: the expansion is first order, so it
+degrades when `Sigma` is large relative to the curvature of `log E(theta)`.
+
+```{r oe_closed}
+cf <- log_oe_closed(coef(m), vcov(m), Xv, yv)   # same default design as log_oe()
+mc <- res[res$metric == "log(O/E)", ]
+
+kable(data.frame(
+  component     = c("M", "S", "FSI"),
+  `closed form` = sprintf("%.4e", c(cf[["M"]], cf[["S"]], cf[["fsi"]])),
+  `Monte Carlo` = sprintf("%.4e", c(mc$M, mc$S, mc$FSI)),
+  ratio         = sprintf("%.3f", c(mc$M / cf[["M"]], mc$S / cf[["S"]],
+                                    mc$FSI / cf[["fsi"]])),
+  check.names = FALSE), align = "lccc")
+```
+
+## C\* as a calibration test
+
+Reported alongside C\* rather than decomposed: under miscalibration the
+standardized statistic grows like `sqrt(n)`, so it is a test statistic and not
+an effect size.
+
+```{r cstar_test}
+kable(data.frame(
+  quantity    = "C* standardized",
+  statistic   = sprintf("%.4f", cstar_test(pi_hat, yv)[["statistic"]]),
+  `p value`   = sprintf("%.4f", cstar_test(pi_hat, yv)[["p.value"]]),
+  check.names = FALSE), align = "lcc")
+```
