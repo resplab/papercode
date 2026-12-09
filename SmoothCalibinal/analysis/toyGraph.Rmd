@@ -1,0 +1,220 @@
+---
+title: "Figures 1 and 2: the folding mechanism and the pointwise bias"
+output: html_document
+author: "Mohsen Sadatsafavi (with assistance from Claude)"
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+source(normalizePath("core.R", winslash = "/"))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 11, fig.height = 4.8, dpi = 150)
+```
+
+## Figure 1
+
+```{r params}
+SIGMA <- 0.03                     # pointwise SE of the smoother, all three points
+OUT   <- "../results/figures"     # written here for \includegraphics
+dir.create(OUT, showWarnings = FALSE)
+```
+
+```{r fig1, fig.height=7.2, fig.width=13, fig.cap="The (hypothetical) true calibration curve on the left marks the three points. Top row: the sampling distribution of the smoothed calibration error. Bottom row: the distribution of its absolute value, obtained by folding the row above about zero. Within a column both rows share a vertical scale, so the piling up of mass on the positive side is visible directly."}
+## Panels: severe -> moderate -> no overlap, left to right.
+## A COMMON sd across all three is deliberate. The bias depends on e/sd, so with
+## sd fixed the horizontal distance from zero in these panels is proportional to
+## position along the bias curve of Figure 2, and the three panels land at e/sd = 0.33,
+## 1.5 and 2.8 -- left, middle and right of that curve. With sd varying they
+## would not correspond.
+XLIM2 <- c(-0.22, 0.22)
+P2 <- data.frame(
+  lab = c("A", "B", "C"),
+  e   = c(0.01, -0.045, -0.084),
+  sd  = SIGMA,
+  txt = c("severe overlap", "moderate overlap", "no overlap"))
+P2$E_abs <- P2$sd * fold_h(P2$e / P2$sd)
+P2$pct   <- 100 * ifelse(P2$e < 0,
+                         pnorm(0, P2$e, P2$sd, lower.tail = FALSE),
+                         pnorm(0, P2$e, P2$sd))
+
+## the manuscript quotes these panel values inline, so persist them
+P2$abs_e <- abs(P2$e)
+P2$bias  <- P2$E_abs - P2$abs_e
+collect(P2, "toyGraph", sigma = SIGMA, panels = P2$lab)
+
+## Colours: one blue hue (the GUSTO figure's; sim_gusto.Rmd, BAND) for the shading of
+## estimated curves on the left and for every density on the right, since the shading
+## shows exactly these sampling distributions. Value labels are grey; the marker lines
+## are dark blue (dotted: e_i, dashed: E|e-hat|), as are the e_i segments on the left.
+HEAT_RGB  <- c(.13, .40, .70)                    # shading of estimated curves
+DENS      <- rgb(.13, .40, .70, .35)             # densities of e-hat and |e-hat|
+DENS_EDGE <- rgb(.13, .40, .70, .9)
+FOLD_LINE <- "#0B3C78"                           # E|e-hat| marker
+LAB_COL   <- "grey25"                            # value labels
+
+## Left panel: the TRUE calibration curve (hypothetical). The curve is g(p) = p + d(p),
+## with d passing exactly through the panel errors at A, B and C. The shading is not a
+## one-sample confidence band but the sampling density of the estimated curve at each
+## predicted risk, N(g(p), SE(p)^2), with SE(p) equal to SIGMA (the panels' SE) at A, B
+## and C and widening towards the ends as real bands do. Opacity is 0.7 x (density /
+## its maximum)^0.6, so the shading stays visible out to about the 95% range and fades
+## where the curve is estimated less precisely. The diagonal therefore runs through dark
+## shading at A, lighter shading at B and almost none at C, as the panel titles say. One
+## example estimated curve is drawn as well, to make the true/estimated distinction
+## visible.
+XP   <- c(A = 0.22, B = 0.50, C = 0.74)          # predicted risk at A, B, C
+dfun <- splinefun(c(0.02, 0.10, XP, 0.90, 0.98),
+                  c(0.015, 0.018, P2$e, -0.060, -0.035), method = "natural")
+stopifnot(all(abs(dfun(XP) - P2$e) < 1e-12))
+PP   <- seq(0.02, 0.98, length.out = 400)
+GG   <- PP + dfun(PP)
+SEP  <- SIGMA * (1 + 1.2 * pmax(0, abs(PP - 0.5) - 0.32) / 0.16)
+stopifnot(all(abs(SIGMA * (1 + 1.2 * pmax(0, abs(XP - 0.5) - 0.32) / 0.16) - SIGMA) < 1e-12))
+
+## One example estimated curve: the true curve plus a smooth Gaussian-process deviation
+## with the band's pointwise SD (random Fourier features, squared-exponential kernel,
+## length scale 0.12). Seed 1146 was picked from 2,000 draws as one that stays within one
+## SD of the true curve everywhere (so well inside the shading) and lies above it at A.
+set.seed(1146)
+KF   <- 400; OMF <- rnorm(KF, 0, 1 / 0.12); PHF <- runif(KF, 0, 2 * pi)
+ZP   <- sqrt(2 / KF) * as.vector(cos(outer(PP, OMF) + rep(PHF, each = length(PP))) %*% rep(1, KF))
+GHAT <- GG + SEP * ZP
+EST_COL <- "grey15"                              # thin dark line: visible on the blue
+
+draw_heat <- function() {
+  ny <- 500; yy <- seq(0, 1, length.out = ny)
+  D  <- outer(yy, seq_along(PP), function(y, j) dnorm(y, GG[j], SEP[j]))
+  A  <- 0.7 * (D / max(D))^0.6
+  M  <- matrix(rgb(HEAT_RGB[1], HEAT_RGB[2], HEAT_RGB[3], alpha = A), nrow = ny)
+  rasterImage(as.raster(M[ny:1, ]), min(PP), 0, max(PP), 1, interpolate = TRUE)
+}
+
+draw_cal <- function() {
+  ## square plot pinned to the top of its column, level with panels A-C; the key goes
+  ## in the space underneath
+  par(mar = c(12.5, 4.2, 3.2, 1.2), pty = "s")
+  plot(NA, xlim = c(0, 1), ylim = c(0, 1), xlab = "Predicted risk", ylab = "True risk",
+       main = "", xaxs = "i", yaxs = "i")
+  draw_heat()
+  abline(0, 1, lty = 2, lwd = 1.8, col = "grey10")
+  lines(PP, GHAT, lty = 1, lwd = 0.9, col = EST_COL)
+  lines(PP, GG, lwd = 2.5)
+  for (k in seq_len(nrow(P2))) {
+    x <- XP[[k]]; y <- x + P2$e[k]
+    segments(x, x, x, y, col = FOLD_LINE, lwd = 3)            # e_i: curve minus diagonal
+    points(x, y, pch = 21, bg = "white", cex = 1.6, lwd = 2)
+    text(x, y, P2$lab[k], pos = if (P2$e[k] > 0) 3 else 1, offset = 0.8, font = 2, cex = 1.15)
+  }
+  legend(-0.05, -0.22, xpd = NA, bty = "n", cex = 0.95, y.intersp = 1.25,
+         lwd = c(2.5, 12, 0.9, 1.8, 3), lty = c(1, 1, 1, 2, 1),
+         col = c("black", rgb(HEAT_RGB[1], HEAT_RGB[2], HEAT_RGB[3], .35), EST_COL, "grey10", FOLD_LINE),
+         legend = c("true calibration curve", "distribution of estimated curves",
+                    "one estimated curve", "perfect calibration",
+                    expression(paste("true calibration error at A, B, C (", e[i], ")"))))
+}
+
+WL <- 1.45                                        # width of the left column (others = 1)
+draw_fig2 <- function() {
+  layout(rbind(c(1, 2, 3, 4), c(1, 5, 6, 7)), widths = c(WL, 1, 1, 1))
+  op <- par(oma = c(0, 0, 4.2, 0), mgp = c(2.6, 0.8, 0))
+  ## The figure prints at about half size, so text is 1.2 times the default (layout
+  ## with 3+ columns would otherwise shrink it to 66%); mex = 1/1.2 keeps margins,
+  ## which are measured in lines of text, at their physical size
+  par(cex = 1.2, mex = 1 / 1.2, cex.main = 1.1)
+  on.exit(par(op))
+  draw_cal()
+  par(pty = "m")
+  xs <- seq(XLIM2[1], XLIM2[2], length.out = 1201)
+  xp <- xs[xs >= 0]
+
+  ## one vertical scale per column, so the two rows are directly comparable
+  ymax <- vapply(seq_len(nrow(P2)), function(k)
+    max(dnorm(xs, P2$e[k], P2$sd[k]),
+        dnorm(xp, P2$e[k], P2$sd[k]) + dnorm(-xp, P2$e[k], P2$sd[k])),
+    numeric(1))
+
+  for (row in 1:2) for (k in seq_len(nrow(P2))) {
+    e <- P2$e[k]; s <- P2$sd[k]; ym <- ymax[k]
+    par(mar = if (row == 1) c(1.6, 1.2, 3.2, 1.2) else c(4.2, 1.2, 1.6, 1.2))
+
+    plot(NA, xlim = XLIM2, ylim = c(0, 1.22 * ym),
+         xlab = if (row == 2) "calibration error" else "",
+         ylab = "", yaxt = "n", xaxt = "n", bty = "n",
+         main = if (row == 1) sprintf("%s.  %s", P2$lab[k], P2$txt[k]) else "")
+    axis(1, labels = row == 2, cex.axis = 0.9)
+
+    if (row == 1) {
+      polygon(c(xs, rev(xs)), c(dnorm(xs, e, s), rep(0, length(xs))),
+              col = DENS, border = DENS_EDGE)
+    } else {
+      df <- dnorm(xp, e, s) + dnorm(-xp, e, s)
+      polygon(c(xp, rev(xp)), c(df, rep(0, length(xp))), col = DENS, border = DENS_EDGE)
+    }
+
+    abline(v = 0, lwd = 2, col = "grey25")
+    abline(h = 0, col = "grey70")
+
+    ## each value is written just above the top of its marker line, anchored at the
+    ## panel edge on the marker's side of zero, so it clears the zero line and the
+    ## density peaks and never runs off the panel
+    if (row == 1) {
+      segments(e, 0, e, 1.08 * ym, lty = 3, lwd = 2, col = FOLD_LINE)
+      text(if (e < 0) XLIM2[1] else XLIM2[2], 1.17 * ym,
+           bquote(e[.(P2$lab[k])] == .(sprintf("%.3f", e))), adj = c(as.numeric(e > 0), 0.5),
+           cex = 0.86, col = LAB_COL, xpd = NA)
+    } else {
+      segments(P2$E_abs[k], 0, P2$E_abs[k], 1.08 * ym, lwd = 2.5,
+               col = FOLD_LINE, lty = 5)
+      text(XLIM2[2], 1.17 * ym,
+           bquote(E * "|" * hat(e)[.(P2$lab[k])] * "|" == .(sprintf("%.3f", P2$E_abs[k]))),
+           adj = c(1, 0.5), cex = 0.86, col = LAB_COL, xpd = NA)
+    }
+  }
+
+  ## one legend, centred over the three density columns
+  par(fig = c(WL / (WL + 3), 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0),
+      new = TRUE)
+  plot(0, 0, type = "n", bty = "n", xaxt = "n", yaxt = "n")
+  legend("top", bty = "n", cex = 0.95, fill = c(DENS, DENS), border = NA,
+         legend = c(
+           expression(paste("Top row: sampling distribution of the smoothed calibration error (",
+                            hat(e), ")")),
+           expression(paste("Bottom row: sampling distribution of its absolute value |",
+                            hat(e), "|"))))
+}
+
+pdf(file.path(OUT, "fig1_folding_2row.pdf"), width = 13, height = 7.2)
+draw_fig2(); invisible(dev.off())
+png(file.path(OUT, "fig1_folding_2row.png"), width = 1950, height = 1080,
+    res = 150)
+draw_fig2(); invisible(dev.off())
+
+draw_fig2()
+```
+
+## Figure 2
+
+```{r fig2}
+library(ggplot2)
+
+## the pointwise bias of |e-hat| in SE units, (E|e-hat| - |e|) / sigma, against
+## e / sigma; symmetric in m, since fold_h is even and so is |m|
+d <- data.frame(m = seq(-3, 3, by = 0.005))
+d$bias <- fold_h(d$m) - abs(d$m)     # (E|e-hat| - |mu|) / sigma
+
+ggplot(d, aes(m, bias)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line(linewidth = 1) +
+  scale_x_continuous(breaks = -3:3, expand = expansion(mult = c(0.02, 0.02))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)), limits = c(0, NA)) +
+  labs(x = expression(frac(E(X) , sigma)),
+       y = expression(frac(E (group("|", X, "|")) - group("|", E(X), "|"),
+                           sigma))) +
+  theme_minimal(base_size = 13) +
+  theme(axis.title.y = element_text(angle = 0, vjust = 0.5),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(OUT, "fig2_bias_curve.pdf"), width = 9, height = 4.4)
+ggsave(file.path(OUT, "fig2_bias_curve.png"), width = 9, height = 4.4,
+       dpi = 150)
+```

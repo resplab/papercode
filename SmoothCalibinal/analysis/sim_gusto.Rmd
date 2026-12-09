@@ -1,0 +1,381 @@
+---
+title: "The GUSTO-I analyses: illustrative example and empirical evaluation"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+author: "Mohsen Sadatsafavi (with assistance from Claude)"
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+CORE <- normalizePath("core.R", winslash = "/")
+source(CORE)
+CORE_MD5 <- core_key(CORE)     # estimators only; see core.R
+suppressPackageStartupMessages(library(predtools))
+
+SCRATCH <- normalizePath(file.path(Sys.getenv("LOCALAPPDATA", tempdir()), "SmoothCalib"),
+                         winslash = "/", mustWork = FALSE)
+for (sub in c("cache", "figure"))
+  dir.create(file.path(SCRATCH, sub), recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.path = paste0(SCRATCH, "/figure/gusto-"),
+  fig.width = 9, fig.height = 5.5)
+```
+
+The GUSTO-I analyses of the paper: the empirical evaluation (Table 2) and the
+illustrative example (Figure 3). These use real outcomes, so there is no known
+true ICI; the argument does not need one.
+
+Each replicate splits GUSTO at random into a validation pool of 32,000 patients
+and a development set of the remaining 8,830. Two prediction models are fitted
+on that development data and then **frozen**:
+
+- a **Small Development Sample**, a random 500 of them -- about 35 events, 5 per
+  variable, so estimated poorly and expected to be substantially miscalibrated;
+- a **Large Development Sample**, all 8,830 -- about 620 events, roughly 88 per
+  variable, so estimated precisely. Whatever miscalibration remains is because a
+  main-effects logistic model misdescribes the truth, not because its
+  coefficients are noisy.
+
+Both are assessed in random subsamples of the *same* validation pool at four
+sample sizes. Because the model and the validation pool are fixed within a
+replicate, the quantity being estimated is identical at every validation sample
+size -- whatever its value happens to be. Any systematic movement of an estimate
+with `n` is therefore bias, and can be shown without knowing the truth.
+
+The split is redrawn between replicates but held fixed across the four
+validation sizes *within* a replicate. That pairing is what licences the
+argument: were it redrawn per size, each `n` would carry a different frozen
+model and hence a different estimand, and drift would no longer be attributable
+to bias.
+
+Calibration curves are estimated by a **logistic GAM** (penalized spline in the
+logit of predicted risk, smoothing parameter by REML). LOESS is impractical at
+this size: its standard errors need a workspace that grows with the square of the
+sample size, and beyond about 30,000 observations it cannot return them.
+
+## Data
+
+```{r data}
+data(gusto, package = "predtools")
+P7   <- c("age", "sho", "hig", "dia", "hyp", "hrt", "sex")
+FORM <- day30 ~ age + sho + hig + dia + hyp + hrt + sex   # main effects only
+g    <- gusto[complete.cases(gusto[, c("day30", P7)]), c("day30", P7)]
+
+data.frame(n = nrow(g), events = sum(g$day30),
+           rate = round(mean(g$day30), 4),
+           predictors = length(P7),
+           binary_predictors = sum(sapply(g[P7],
+                                          function(v) length(unique(v)) == 2)))
+```
+
+## Design
+
+```{r design}
+QUICK  <- FALSE
+RERUN  <- FALSE     # TRUE, or delete the .rds, to re-run
+NREP   <- if (QUICK) 8 else 100
+NVAL   <- 32000                      # validation pool; the rest is development
+NSMALL <- 500                        # the deliberately under-powered fit
+NS     <- if (QUICK) c(500, 2000) else c(500, 2000, 8000, NVAL)
+SM     <- c("gam")   # the table and figure use SM[1]
+NCORES <- 8
+
+cat("n =", nrow(g), " validation pool:", NVAL,
+    " development:", nrow(g) - NVAL, "(full) and", NSMALL, "(small)\n",
+    "replicates:", NREP, " validation sizes:", paste(NS, collapse = ", "),
+    " smoothers:", paste(SM, collapse = ", "), "\n")
+```
+
+## Run
+
+```{r run}
+RES <- file.path(RESULTS_DIR, "gusto.rds")
+
+one_rep <- function(r) {
+  set.seed(60000 + r)
+  idx  <- sample(nrow(g))
+  val  <- g[idx[seq_len(NVAL)], ]                 # fixed for this replicate
+  devi <- idx[-seq_len(NVAL)]
+  devs <- list(large = devi, small = sample(devi, NSMALL))
+
+  do.call(rbind, lapply(names(devs), function(lab) {
+    f  <- suppressWarnings(glm(FORM, data = g[devs[[lab]], ],
+                               family = binomial()))
+    pr <- as.numeric(predict(f, newdata = val, type = "response"))
+    do.call(rbind, lapply(NS, function(n) {
+      k <- if (n >= NVAL) seq_len(NVAL) else sample(NVAL, n)
+      do.call(rbind, lapply(SM, function(sm) {
+        v <- suppressWarnings(
+               debias_from_data(val$day30[k], pr[k], smoother = sm))
+        data.frame(rep = r, dev = lab, dev_n = length(devs[[lab]]),
+                   dev_events = sum(g$day30[devs[[lab]]]), n = n, smoother = sm,
+                   est = c("raw", DEBIAS_METHODS),
+                   value = unname(v[c("raw", DEBIAS_METHODS)]),
+                   floor = unname(v["floor"]), khat = unname(v["khat"]))
+      }))
+    }))
+  }))
+}
+
+## re-run when the stored results were produced with other smoothers
+STALE_SM <- file.exists(RES) &&
+  !identical(as.character(attr(readRDS(RES), "meta")$smoothers), SM)
+if (RERUN || !file.exists(RES) || STALE_SM) {
+  cl <- core_cluster(CORE, ncores = NCORES)
+  parallel::clusterExport(cl, c("g", "FORM", "NS", "SM", "NVAL", "NSMALL",
+                                "one_rep"), envir = environment())
+  res <- do.call(rbind, parallel::parLapply(cl, seq_len(NREP), one_rep))
+  parallel::stopCluster(cl)
+  res$est <- factor(res$est, levels = c("raw", DEBIAS_METHODS))
+  ## small first: it is the scenario the paper leads with
+  res$dev <- factor(res$dev, levels = c("small", "large"),
+                    labels = c("Small Development Sample",
+                               "Large Development Sample"))
+  collect(res, "gusto", nrep = NREP, ns = NS, smoothers = SM, nval = NVAL,
+          nsmall = NSMALL, cells = NREP * 2 * length(NS) * length(SM),
+          n_total = nrow(g), events = sum(g$day30),
+          rate = mean(g$day30), predictors = P7, core = CORE_MD5)
+} else {
+  res <- readRDS(RES)
+  m   <- attr(res, "meta")
+  cat("loaded", RES, "--",
+      paste(names(m), vapply(m, paste, "", collapse = ","), sep = "=",
+            collapse = "  "), "\n")
+  if (!is.null(m$core) && !identical(m$core, CORE_MD5))
+    warning("core.R's estimators have changed since these results were ",
+            "produced; set RERUN <- TRUE to regenerate.", call. = FALSE)
+}
+str(res)
+```
+
+## Development samples and failures
+
+```{r checks}
+data.frame(dev           = levels(res$dev),
+           dev_n         = tapply(res$dev_n, res$dev, function(v) v[1]),
+           median_events = tapply(res$dev_events, res$dev, median),
+           epv           = round(tapply(res$dev_events, res$dev, median) /
+                                 length(P7), 1),
+           non_finite    = tapply(!is.finite(res$value), res$dev, sum))
+```
+
+## Table 2
+
+Cells are the mean over replicates, with the Monte Carlo standard error of that
+mean in brackets.
+
+```{r table-manuscript}
+E    <- levels(res$est)
+HEAD <- c(raw = "Raw ICI", lp = "LP", li = "LI", gp = "GP", gi = "GI")
+NC   <- 1L + length(E)          # n, then one column per estimator
+NDEV <- setNames(c(NSMALL, nrow(g) - NVAL), levels(res$dev))   # development sizes
+
+cellfmt <- function(v) {
+  ok <- is.finite(v)
+  sprintf("%.1f (%.1f)", 1000 * mean(v[ok]), 1000 * sd(v[ok]) / sqrt(sum(ok)))
+}
+
+body <- character(0)
+for (dv in rev(levels(res$dev))) {   # large development sample first, as in the text
+  body <- c(body, paste0("\\multicolumn{", NC, "}{@{}l}{\\emph{", dv, " (",
+                         formatC(NDEV[[dv]], format = "d", big.mark = ","),
+                         " patients)}} \\\\"))
+  for (nn in NS) {
+    z <- res[res$dev == dv & res$n == nn & res$smoother == SM[1], ]
+    body <- c(body, paste0(paste(c(
+      formatC(nn, format = "d", big.mark = ","),
+      vapply(E, function(e) cellfmt(z$value[z$est == e]), character(1))),
+      collapse = " & "), " \\\\"))
+  }
+  body <- c(body, "\\addlinespace")
+}
+body <- head(body, -1)          # no trailing space after the final block
+
+## only the tabular is written here; the table environment, caption and note live
+## in the manuscript, so they can be edited there
+tex <- c(
+  "\\begin{tabular}{@{}lrrrrr@{}}",
+  "\\hline",
+  paste0("$n$ & ", paste(HEAD[E], collapse = " & "), " \\\\"),
+  "\\hline",
+  body,
+  "\\hline",
+  "\\end{tabular}")
+
+dir.create("../results/tables", showWarnings = FALSE)
+writeLines(tex, "../results/tables/gusto_tabular.tex")
+cat("wrote ../results/tables/gusto_tabular.tex --", length(tex), "lines\n")
+
+## the same numbers as a plain frame, with the noise floor
+do.call(rbind, lapply(levels(res$dev), function(dv)
+  do.call(rbind, lapply(NS, function(nn) {
+    z <- res[res$dev == dv & res$n == nn & res$smoother == SM[1], ]
+    data.frame(development = dv, n = nn,
+               floor = round(1000 * mean(z$floor, na.rm = TRUE), 1),
+               setNames(lapply(E, function(e) cellfmt(z$value[z$est == e])), E),
+               check.names = FALSE)
+  }))))
+```
+
+## Figure 3: illustrative example
+
+The two development models of replicate
+`EXREP` (as in `one_rep()`: a random 500 of the development patients, and all of
+them), each assessed in a random validation subsample of 500 and in the whole
+pool of 32000, with the smoother used for the table (`SM[1]`). Both models are
+assessed in the same subsamples. Beneath each calibration plot a strip shows the
+absolute calibration error along the curve and the adjusted error each method
+implies at every point: LP `max(0, 2|e| - mu_FN(e, se))`, LI `k_i |e|`, GP
+`2|e| - mu_FN(e, se)` (LP before the clamp, so negative wherever |e| is small
+relative to se) and GI `k |e|`. The mean of each over the validation sample is
+that method's ICI (for GP, clamped at zero). The panel values are a single split,
+not the averages tabulated above; they are collected so the manuscript can quote
+them.
+
+```{r fig-example, fig.width=8, fig.height=5.2}
+EXPDF <- file.path("../results/figures", "fig_gusto_example.pdf")
+EXN   <- c(500, NVAL)                  # the validation sizes shown
+
+EXREP <- 1                             # the replicate shown
+set.seed(60000 + EXREP)                # its split, exactly as in one_rep()
+idx  <- sample(nrow(g))
+vv   <- g[idx[seq_len(NVAL)], ]
+devi <- idx[-seq_len(NVAL)]
+devx <- list(large = devi, small = sample(devi, NSMALL))[c("small", "large")]
+PRX  <- lapply(devx, function(d) as.numeric(predict(
+          suppressWarnings(glm(FORM, data = g[d, ], family = binomial())),
+          newdata = vv, type = "response")))
+
+set.seed(99)                           # one validation subsample per n, shared
+KS <- lapply(EXN, function(n) if (n >= NVAL) seq_len(NVAL) else sample(NVAL, n))
+
+EM <- c("raw", "lp", "li", "gp", "gi")
+EX <- do.call(c, lapply(names(devx), function(dv) lapply(seq_along(EXN), function(j) {
+  k   <- KS[[j]]
+  cal <- suppressWarnings(fit_calib(vv$day30[k], PRX[[dv]][k], smoother = SM[1]))
+  v   <- suppressWarnings(debias_ici(cal$pr, cal$ghat, cal$se))
+  e   <- cal$ghat - cal$pr; s <- cal$se; ae <- abs(e)
+  list(dev = dv, n = EXN[j], pr = cal$pr, ghat = cal$ghat, se = s,
+       err = list(raw = ae,
+                  lp  = pmax(0, 2 * ae - s * fold_h(e / s)),
+                  li  = s * fold_h_inv(ae / s),
+                  gp  = 2 * ae - s * fold_h(e / s),        # LP before the clamp
+                  gi  = attr(v, "khat") * ae),
+       ici = c(raw = attr(v, "raw"), v[c("lp", "li", "gp", "gi")]),
+       floor = attr(v, "floor"), khat = attr(v, "khat"))
+})))
+
+## Axes. The calibration plots are square with equal axes, both stopping at XMAX
+## (most patients are at low risk); the ICIs are still computed over all patients.
+## One error scale for all panels, with headroom for the ICI table.
+XMAX <- 0.25
+XL  <- c(0, XMAX)
+inx <- function(z) z$pr <= XMAX
+YS  <- range(unlist(lapply(EX, function(z) unlist(lapply(z$err, `[`, inx(z))))),
+             na.rm = TRUE)
+YS  <- c(min(YS[1], 0) * 1.05, YS[2] * 1.45)
+HB  <- seq(0, XMAX, length.out = 31)   # histogram of predicted risk, pool-wide
+HD  <- lapply(PRX, function(p) {
+         h <- hist(p[p <= XMAX], breaks = HB, plot = FALSE)$counts; h / max(h)
+       })
+COL <- CURVE_COL[EM]                   # the palette of the bias and MAE figures
+LTY <- c(raw = 1, lp = 1, li = 1, gp = 2, gi = 1)
+LWD <- c(raw = 2, lp = 1, li = 1, gp = 1, gi = 1)      # adjusted errors narrower than raw
+LAB <- c(raw = "Raw", lp = "LP", li = "LI", gp = "GP", gi = "GI")
+BAND <- rgb(.13, .40, .70, .18)
+DEVLAB <- vapply(devx, function(d) sprintf("Development sample: %s patients",
+                                           format(length(d), big.mark = ",")), "")
+FIGW <- 8; FIGH <- 5.2
+
+## the y axis of the left-most column only: tick labels and title sit in the outer
+## margin, so every panel keeps the same width
+yaxis_left <- function(title) {
+  op <- par(xpd = NA); on.exit(par(op))
+  axis(2)
+  mtext(title, side = 2, line = 2.6, las = 0, cex = 0.7)
+}
+
+## the ICIs of one panel as a small table in its top-left corner, each row in the
+## colour of its curve
+ici_table <- function(ici) {
+  u  <- par("usr"); cx <- 0.95                 # relative to par("cex")
+  x0 <- u[1] + 0.04 * diff(u[1:2]); x1 <- x0 + 0.30 * diff(u[1:2])
+  dy <- 1.35 * strheight("M", cex = cx)
+  y  <- u[4] - 0.05 * diff(u[3:4])
+  text(x0, y, "ICI × 1000", adj = c(0, 1), cex = cx)   # no plotmath: no Symbol font
+  y <- y - 0.2 * dy
+  for (i in seq_along(EM)) {
+    y <- y - dy
+    text(x0, y, LAB[[EM[i]]], adj = c(0, 1), cex = cx, col = COL[[EM[i]]])
+    text(x1, y, sprintf("%.1f", 1000 * ici[[EM[i]]]), adj = c(1, 1), cex = cx,
+         col = COL[[EM[i]]])
+  }
+}
+
+draw_example <- function() {
+  ## columns: small-sample model at n = 500 and 32000, a gap, the large-sample model
+  layout(matrix(c(1, 2, 3, 4, 0, 0, 5, 6, 7, 8), nrow = 2),
+         widths = c(1, 1, 0.12, 1, 1), heights = c(1.95, 2.0))
+  par(oma = c(4.6, 4.0, 1.6, 0.3), mgp = c(2.4, 0.5, 0), tcl = -0.3, cex = 0.7, las = 1)
+  for (i in seq_along(EX)) {
+    z <- EX[[i]]; s <- inx(z)
+
+    ## calibration plot: square, equal axes
+    par(mar = c(0.4, 0.6, 1.6, 0.6), pty = "s")
+    plot(NA, xlim = XL, ylim = XL, axes = FALSE, xlab = "", ylab = "")
+    box(); axis(1, labels = FALSE)
+    if (i == 1) yaxis_left("observed risk") else axis(2, labels = FALSE)
+    rect(HB[-length(HB)], 0, HB[-1], 0.2 * XMAX * HD[[z$dev]], col = "grey88", border = NA)
+    title(main = sprintf("n = %s", format(z$n, big.mark = ",")), line = 0.5,
+          cex.main = 0.95)
+    polygon(c(z$pr[s], rev(z$pr[s])),                   # 95% pointwise band
+            c(z$ghat[s] - qnorm(0.975) * z$se[s], rev(z$ghat[s] + qnorm(0.975) * z$se[s])),
+            col = BAND, border = NA)
+    abline(0, 1, col = "grey55", lty = 2)
+    lines(z$pr[s], z$ghat[s], col = COL[["raw"]], lwd = 2)
+
+    ## strip: absolute error, raw and as adjusted by each method
+    par(mar = c(1.7, 0.6, 0.3, 0.6), pty = "s")
+    plot(NA, xlim = XL, ylim = YS, axes = FALSE, xlab = "", ylab = "")
+    box(); axis(1, at = seq(0, XMAX, 0.05), labels = c("0", "", "0.1", "", "0.2", ""))
+    if (i == 1) yaxis_left("abs. error") else axis(2, labels = FALSE)
+    abline(h = 0, col = "grey70")
+    for (m in EM) lines(z$pr[s], z$err[[m]][s], col = COL[[m]], lty = LTY[[m]], lwd = LWD[[m]])
+    ici_table(z$ici)
+  }
+  mtext("predicted risk", side = 1, outer = TRUE, line = 0.6, cex = 0.7)
+  mtext(DEVLAB, side = 3, outer = TRUE, line = 0.3, at = c(1, 3.12) / 4.12, cex = 0.75,
+        font = 2)
+  par(pty = "m")                               # the panels above are square
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+  plot.new(); par(cex = 0.72)
+  legend("bottom", ncol = 4, bty = "n", x.intersp = 0.6, xpd = NA,
+         legend = c("Estimated curve / raw error", "Local Plug-in (LP)",
+                    "Local Inversion (LI)", "Global Plug-in (GP, unclipped)",
+                    "Global Inversion (GI)", "95% pointwise CI",
+                    "Perfect calibration", "Distribution of predicted risk"),
+         col = c(COL[EM], BAND, "grey55", "grey88"),
+         lty = c(LTY[EM], NA, 2, NA), lwd = c(LWD[EM], NA, 1, NA),
+         pch = c(rep(NA, 5), 15, NA, 15), pt.cex = 2)
+}
+
+## the numbers the manuscript quotes for this figure
+EXTAB <- do.call(rbind, lapply(EX, function(z)
+  data.frame(dev = z$dev, n = z$n, t(z$ici), floor = z$floor, khat = z$khat,
+             row.names = NULL)))
+collect(EXTAB, "gusto_cal", smoother = SM[1], replicate = EXREP,
+        dev_size = vapply(devx, length, 0),
+        dev_events = vapply(devx, function(d) sum(g$day30[d]), 0), xmax = XMAX)
+print(EXTAB, digits = 3)
+
+dir.create("../results/figures", showWarnings = FALSE)
+pdf(EXPDF, width = FIGW, height = FIGH); draw_example(); invisible(dev.off())
+png(sub("[.]pdf$", ".png", EXPDF), width = FIGW * 150, height = FIGH * 150, res = 150)
+draw_example(); invisible(dev.off())
+draw_example()
+```

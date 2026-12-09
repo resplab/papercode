@@ -1,0 +1,392 @@
+﻿---
+title: "Simulation studies: figures and tables"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+author: "Mohsen Sadatsafavi (with assistance from Claude)"
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+CORE <- normalizePath("core.R", winslash = "/")
+source(CORE)
+CORE_MD5 <- core_key(CORE)     # estimators only; see core.R
+
+SCRATCH <- normalizePath(file.path(Sys.getenv("LOCALAPPDATA", tempdir()), "SmoothCalib"),
+                         winslash = "/", mustWork = FALSE)
+for (sub in c("cache", "figure"))
+  dir.create(file.path(SCRATCH, sub), recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  cache.path = paste0(SCRATCH, "/cache/austin-"),
+  fig.path   = paste0(SCRATCH, "/figure/austin-"),
+  fig.width = 9, fig.height = 5.5)
+```
+
+This document reads the results of `sim_austin_frozen.R` and `sim_austin_boot.R`
+and writes the simulation figures and tables of the paper: Figures 4 and 5,
+Table 1, and Figures S1 to S7 of Additional file 1, together with the Monte
+Carlo standard errors quoted in the text. Run both scripts first.
+
+The design follows the two simulations of Austin & Steyerberg (2019), *Stat Med*
+**38**(21):4051-4065: `logit(p) = x + a2 x^2` (quadratic design) and
+`logit(p) = x1 + x2 + a3 x1 x2` (interaction design), with independent N(0, 1)
+covariates. The prediction model is either the true model (perfectly calibrated,
+true ICI 0) or a logistic model omitting the term, developed on 1,000 patients in
+every replicate, whose exact true ICI, E50 and E90 are computed in the
+simulation. Each model is validated at n = 250 to 4,000 with three smoothers
+(LOESS, a restricted cubic spline and a logistic GAM), in 1,000 replicates.
+
+## Results
+
+```{r load}
+RES <- file.path(RESULTS_DIR, "austin_frozen.rds")
+if (!file.exists(RES))
+  stop("run sim_austin_frozen.R first: ", RES, " not found", call. = FALSE)
+res <- readRDS(RES)
+m   <- attr(res, "meta")
+NS  <- m$n_grid
+cat("loaded", RES, "-- replicates:", m$nsim, " development sample:", m$ndev,
+    " smoothers:", paste(m$smoothers, collapse = ", "), "\n")
+if (!is.null(m$core) && !identical(m$core, CORE_MD5))
+  warning("core.R's estimators have changed since these results were ",
+          "produced; re-run sim_austin_frozen.R to regenerate.", call. = FALSE)
+str(res)
+```
+
+## Figures 4 and 5 (LOESS)
+
+```{r fig-manuscript, include=FALSE}
+## Each point is drawn as a 95% Monte Carlo interval, from the Monte Carlo SEs of
+## bias and MAE in every cell (from the replicate-level results). M, with every
+## smoother, is also used by the stacked figures of Additional file 1.
+REPF <- readRDS(file.path(RESULTS_DIR, "austin_frozen_rep.rds"))
+MCC  <- do.call(rbind, lapply(split(REPF, REPF[c("sim", "model", "a", "n", "smoother")], drop = TRUE),
+  function(d) do.call(rbind, lapply(c("raw", DEBIAS_METHODS), function(e) {
+    err <- d[[e]] - d$truth; ok <- is.finite(err); k <- sum(ok)
+    data.frame(sim = d$sim[1], model = d$model[1], a = d$a[1], n = d$n[1],
+               smoother = as.character(d$smoother[1]), est = e, se_bias = sd(err[ok]) / sqrt(k), se_mae = sd(abs(err[ok])) / sqrt(k))
+  }))))
+M <- merge(transform(res, smoother = as.character(smoother), est = as.character(est)), MCC,
+           by = c("sim", "model", "a", "n", "smoother", "est"))
+M$sim <- ifelse(M$sim == "quad", "quadratic", "interaction")
+OUT <- "../results/figures"; dir.create(OUT, showWarnings = FALSE)
+
+## Figures 4 and 5 (LOESS): bias over MAE, one column per scenario (the true
+## model, then the developed models at each a). Each row shares its y range across
+## the two designs, so the pair is read on one scale.
+DSF  <- c(quadratic = "quad", interaction = "inter")
+dsm  <- M[M$smoother == "loess", ]
+ests <- c("raw", DEBIAS_METHODS)
+yl   <- design_ylim(dsm)
+for (ds in names(DSF)) for (dv in c("pdf", "png")) {
+  fn <- file.path(OUT, sprintf("fig_sim_loess_%s.%s", DSF[[ds]], dv))
+  if (dv == "pdf") pdf(fn, width = 11.5, height = 6)
+  else             png(fn, width = 1610, height = 840, res = 140)   # = the 11.5 x 6 in PDF
+  panel_design(dsm[dsm$sim == ds, ], ests, yl, labels = FIG_LABELS[ests],
+               alab = if (ds == "quadratic") "a2" else "a3")
+  invisible(dev.off())
+}
+```
+
+## Monte Carlo standard errors, ICI
+
+The largest Monte Carlo SE of a paired difference from the raw ICI, per
+smoother, as quoted in Additional file 1. Every estimator is computed on the same
+replicates, so these are smaller than the SEs of the estimates themselves.
+
+```{r mcse-ici}
+reps <- REPF                                # the replicate-level results, read above
+EST  <- c("raw", DEBIAS_METHODS)
+
+## largest Monte Carlo SE in one cell (rows: bias, MAE, and the paired
+## differences from raw), maximised over the estimators
+mcse_row <- function(d) {
+  s <- vapply(EST, function(e) {
+    err <- d[[e]] - d$truth; ok <- is.finite(err); k <- sum(ok)
+    d0  <- abs(d$raw - d$truth)
+    c(bias  = sd(err[ok]), mae = sd(abs(err[ok])),
+      dbias = if (e == "raw") NA else sd((d[[e]] - d$raw)[ok]),
+      dmae  = if (e == "raw") NA else sd((abs(err) - d0)[ok])) / sqrt(k)
+  }, numeric(4))
+  apply(s, 1, max, na.rm = TRUE)
+}
+
+DMAX <- list()
+for (sm in m$smoothers) {
+  r    <- reps[reps$smoother == sm, ]
+  dmax <- c(dbias = 0, dmae = 0)
+  for (ds in c("quad", "inter")) for (cc in scen_order(scen_key(res[res$sim == ds, ])))
+    for (nn in NS) {
+      mc   <- mcse_row(r[r$sim == ds & scen_key(r) == cc & r$n == nn, ])
+      dmax <- pmax(dmax, mc[c("dbias", "dmae")])
+    }
+  DMAX[[sm]] <- data.frame(smoother = sm, dbias = dmax[["dbias"]],
+                           dmae = dmax[["dmae"]])
+}
+collect(do.call(rbind, DMAX), "austin_mcse", nsim = m$nsim,
+        smoothers = m$smoothers, core = CORE_MD5)
+```
+
+## E50 and E90
+
+E50 and E90 are read off the adjusted absolute errors that LP, LI and GI imply
+at each point (their means are the corrected ICIs); GP's read-offs equal LP's.
+
+```{r quantiles}
+QRES <- file.path(RESULTS_DIR, "austin_frozen_q.rds")
+if (!file.exists(QRES))
+  stop("run sim_austin_frozen.R first: ", QRES, " not found", call. = FALSE)
+qc_all <- readRDS(QRES); qm <- attr(qc_all, "meta")
+qr_all <- readRDS(file.path(RESULTS_DIR, "austin_frozen_q_rep.rds"))
+QE   <- c("raw", "lp", "li", "gi")          # no GP: its read-offs equal LP's
+QLAB <- c(e50 = "E50", e90 = "E90")
+
+## largest Monte Carlo SE in one cell, for bias and MAE and for the paired
+## differences from raw, maximised over the estimators
+qmcse <- function(d) {
+  w  <- reshape(d[c("rep", "est", "value", "truth")], idvar = c("rep", "truth"),
+                timevar = "est", direction = "wide")
+  s <- vapply(QE, function(e) {
+    err <- w[[paste0("value.", e)]] - w$truth; ok <- is.finite(err); k <- sum(ok)
+    d0  <- abs(w$value.raw - w$truth)
+    c(bias  = sd(err[ok]), mae = sd(abs(err[ok])),
+      dbias = if (e == "raw") NA else sd((w[[paste0("value.", e)]] - w$value.raw)[ok]),
+      dmae  = if (e == "raw") NA else sd((abs(err) - d0)[ok])) / sqrt(k)
+  }, numeric(4))
+  apply(s, 1, max, na.rm = TRUE)
+}
+
+## the largest MCSE of a paired difference from raw, over every cell of every smoother
+QMAX <- list()
+for (q in names(QLAB)) {
+  dmax <- c(dbias = 0, dmae = 0)
+  for (sm in unique(qr_all$smoother)) {
+    z <- qr_all[qr_all$metric == q & qr_all$smoother == sm, ]
+    for (cell in split(z, z[c("sim", "model", "a", "n")], drop = TRUE))
+      dmax <- pmax(dmax, qmcse(cell)[c("dbias", "dmae")])
+  }
+  QMAX[[q]] <- data.frame(metric = q, dbias = dmax[["dbias"]], dmae = dmax[["dmae"]])
+}
+collect(do.call(rbind, QMAX), "austin_quantiles_mcse", nsim = qm$nsim,
+        smoother = unique(as.character(qr_all$smoother)), core = CORE_MD5)
+
+## cell summaries with Monte Carlo SEs, for the stacked figures
+QF <- do.call(rbind, lapply(split(qr_all, qr_all[c("smoother", "metric", "sim", "model", "a", "n", "est")],
+                                  drop = TRUE),
+  function(d) {
+    err <- d$value - d$truth; ok <- is.finite(err); k <- sum(ok)
+    data.frame(smoother = as.character(d$smoother[1]), metric = d$metric[1], sim = d$sim[1],
+               model = d$model[1], a = d$a[1], n = d$n[1],
+               est = as.character(d$est[1]), truth = mean(d$truth),
+               bias = mean(err[ok]), mae = mean(abs(err[ok])),
+               se_bias = sd(err[ok]) / sqrt(k), se_mae = sd(abs(err[ok])) / sqrt(k))
+  }))
+```
+
+## Figures S2 to S7 (Additional file 1)
+
+```{r fig-appendix-stacked, include=FALSE}
+## Appendix figures: one per smoother and design, stacking ICI, E50 and E90 (a bias
+## and an MAE row each). LOESS also shows the bootstrap versions of the methods
+## (sim_austin_boot.R, paired with the same replicates): dashed in the colour of
+## their counterpart, the quantile-matched bootstrap GI dotted.
+MI    <- M; MI$sim <- ifelse(MI$sim == "quadratic", "quad", "inter")   # ICI cells, with MCSEs
+SKEEP <- c("model", "a", "n", "est", "truth", "bias", "mae", "se_bias", "se_mae")
+BE    <- c("bsloc", "bli", "bs", "bgi", "bgiq")
+BT    <- if (file.exists(file.path(RESULTS_DIR, "austin_boot.rds")))
+           readRDS(file.path(RESULTS_DIR, "austin_boot.rds")) else NULL
+SLAB  <- replace(FIG_LABELS, "raw", "Raw")
+for (sm in unique(MI$smoother)) for (ds in c("quad", "inter")) {
+  DL <- list(ici = MI[MI$smoother == sm & MI$sim == ds, SKEEP])
+  for (q in names(QLAB)) DL[[q]] <- QF[QF$smoother == sm & QF$sim == ds & QF$metric == q, SKEEP]
+  ES <- list(ici = c("raw", DEBIAS_METHODS), e50 = QE, e90 = QE)    # no GP for quantiles: = LP
+  if (sm == "loess" && !is.null(BT)) for (m in names(DL)) {
+    b <- BT[BT$smoother == sm & BT$sim == ds & BT$metric == m & BT$est %in% BE, SKEEP]
+    DL[[m]] <- rbind(DL[[m]], b)
+    ES[[m]] <- c(ES[[m]], intersect(BE, unique(b$est)))
+  }
+  for (dv in c("pdf", "png")) {
+    fn <- file.path("../results/figures", sprintf("fig_appx_%s_%s.%s", sm, ds, dv))
+    if (dv == "pdf") pdf(fn, width = 11.5, height = 15)
+    else             png(fn, width = 1610, height = 2100, res = 140)   # = the 11.5 x 15 in PDF
+    panel_stack(DL, ES, labels = SLAB, alab = if (ds == "quad") "a2" else "a3",
+                leg_ncol = if (length(unique(unlist(ES))) > 5) 3 else 5)
+    invisible(dev.off())
+  }
+}
+cat("wrote", length(list.files("../results/figures", "^fig_appx_.*pdf$")), "stacked appendix figures\n")
+```
+
+## Table 1
+
+Averages of the values the simulation figures plot, for the ICI, E50 and E90 with
+each smoother. Panel A is the true model, whose true ICI (and E50, E90) is 0:
+every estimator is non-negative, so its mean is both its bias and its MAE. Panels
+B and C are the developed (miscalibrated) models, over every design, value of $a$
+and $n$: mean absolute bias (B; over- and under-estimation do not cancel) and mean
+MAE (C). Every plotted point counts once; the percent change from the raw
+estimate is in brackets.
+
+```{r tables-summary}
+SUMR <- rbind(
+  data.frame(metric = "ICI", smoother = as.character(res$smoother), model = res$model,
+             est = as.character(res$est), bias = res$bias, mae = res$mae),
+  data.frame(metric = toupper(qc_all$metric), smoother = as.character(qc_all$smoother),
+             model = qc_all$model, est = as.character(qc_all$est),
+             bias = qc_all$bias, mae = qc_all$mae))
+SMN <- c(loess = "LOESS", rcs = "RCS", gam = "GAM")
+SMN <- SMN[names(SMN) %in% SUMR$smoother]
+## for the true model, bias and MAE must coincide (no estimate is negative)
+tm <- SUMR$model == "true"
+cat("true model, max |bias - MAE|:", max(abs(SUMR$bias[tm] - SUMR$mae[tm])), "\n")
+## percent change, typeset: "$-$26\%", "+7\%", "0\%"
+pchg <- function(x) { r <- round(x); ifelse(r == 0, "0\\%",
+  ifelse(r < 0, sprintf("$-$%d\\%%", -r), sprintf("+%d\\%%", r))) }
+
+## one row: mean over the scenarios of one type of |bias| or MAE, per estimator
+sum_row <- function(metric, smoother, model, what) {
+  z <- SUMR[SUMR$metric == metric & SUMR$smoother == smoother & SUMR$model == model, ]
+  if (!nrow(z)) return(NULL)
+  v <- function(e) { x <- z[[what]][z$est == e]; if (length(x)) mean(abs(x)) else NA }
+  r <- v("raw")
+  c(sprintf("%.1f", 1000 * r), vapply(c("lp", "li", "gp", "gi"), function(e) {
+    x <- v(e); if (is.na(x)) "= LP" else sprintf("%.1f (%s)", 1000 * x, pchg(100 * (x / r - 1)))
+  }, ""))
+}
+
+## one tabular: rows = metric x smoother within each of the three panels; the
+## metric column is shown only when the table holds more than one metric, naming
+## each metric once at the head of its block, with a small gap between blocks
+write_summary <- function(metrics, file, what0) {
+  lead <- length(metrics) > 1
+  nc   <- 6L + lead
+  panel <- function(model, what, title) c(
+    sprintf("\\multicolumn{%d}{@{}l}{\\emph{%s}} \\\\", nc, title),
+    unlist(lapply(metrics, function(mt) c(
+      lapply(names(SMN), function(s) {
+        v <- sum_row(mt, s, model, what)
+        if (is.null(v)) NULL else
+          paste0(paste(c(if (lead) (if (s == names(SMN)[1]) mt else ""), SMN[[s]], v),
+                       collapse = " & "), " \\\\")
+      }),
+      if (lead && mt != tail(metrics, 1)) "\\addlinespace[1pt]"))))
+  tex <- c(sprintf("\\begin{tabular}{@{}%s@{}}", paste0(strrep("l", 1 + lead), "rrrrr")),
+    "\\hline",
+    paste0(if (lead) "Summary & ", "Smoother & Raw & LP & LI & GP & GI \\\\"), "\\hline",
+    panel("true", "bias", sprintf("A. True model (true %s of 0): mean estimate, equal to bias and MAE", what0)),
+    "\\addlinespace[4pt]",
+    panel("fitted", "bias", "B. Miscalibrated models: mean absolute bias"),
+    "\\addlinespace[4pt]",
+    panel("fitted", "mae", "C. Miscalibrated models: mean absolute error"),
+    "\\hline", "\\end{tabular}")
+  writeLines(tex, file.path("../results/tables", file))
+  cat("wrote ../results/tables/", file, "\n", sep = "")
+}
+write_summary(c("ICI", "E50", "E90"), "summary_tabular.tex", "value")
+```
+
+## Figure S1 (Additional file 1): calibration of the simulated prediction models
+
+The true calibration curves of the developed models. Grey: 60 randomly chosen
+replicates; black: the model an infinite development sample would give (the
+population fit), around which the replicates scatter. The curves are exact. In
+the quadratic design the prediction is monotone in $x$, so
+$g(\hat\pi(x)) = \text{expit}(x + a x^2)$. In the interaction design the
+prediction depends on the covariates only through $z = (b_1 x_1 + b_2 x_2)/s$, so
+$g = E_w[p \mid z]$ over the orthogonal direction $w$, by Gauss-Hermite quadrature
+(as `true_err()` in the simulation). Each curve is drawn over the 1st-99th
+percentile of its own predicted risks; the shading is the distribution of the
+population fit's predicted risk.
+
+```{r fig-devcurves, fig.height=5.2, fig.width=9}
+DMR <- readRDS(file.path(RESULTS_DIR, "austin_dev_models.rds"))
+DMM <- attr(DMR, "meta")
+ghq <- function(K) {                                    # probabilists' Hermite, Golub-Welsch
+  J <- matrix(0, K, K); off <- sqrt(seq_len(K - 1))
+  J[cbind(1:(K - 1), 2:K)] <- off; J[cbind(2:K, 1:(K - 1))] <- off
+  e <- eigen(J, symmetric = TRUE); list(x = e$values, w = e$vectors[1, ]^2)
+}
+GH1 <- ghq(40); GH2 <- ghq(60)
+ZG  <- qnorm((seq_len(4000) - 0.5) / 4000)
+ZC  <- ZG[ZG >= qnorm(0.01) & ZG <= qnorm(0.99)]      # 1st-99th percentile of predicted risk
+P2  <- expand.grid(i = seq_along(GH2$x), j = seq_along(GH2$x))
+POP <- data.frame(x1 = GH2$x[P2$i], x2 = GH2$x[P2$j], wt = GH2$w[P2$i] * GH2$w[P2$j])
+## exact true calibration curve of a model with coefficients cf
+dev_curve <- function(ds, cf, a) {
+  if (ds == "quad") return(list(pr = plogis(cf[1] + cf[2] * ZC), g = plogis(ZC + a * ZC^2)))
+  s  <- sqrt(cf[2]^2 + cf[3]^2)
+  x1 <- outer(ZC, GH1$x, function(z, w) (cf[2] * z - cf[3] * w) / s)
+  x2 <- outer(ZC, GH1$x, function(z, w) (cf[3] * z + cf[2] * w) / s)
+  list(pr = plogis(cf[1] + s * ZC), g = as.vector(plogis(x1 + x2 + a * x1 * x2) %*% GH1$w))
+}
+## population (infinite development sample) fit, by quadrature
+pop_fit <- function(ds, a) unname(coef(suppressWarnings(
+  if (ds == "quad") glm(p ~ x, family = quasibinomial(),
+                        data = data.frame(x = ZG, p = plogis(ZG + a * ZG^2)))
+  else glm(plogis(x1 + x2 + a * x1 * x2) ~ x1 + x2, family = quasibinomial(),
+           data = POP, weights = wt))))
+DSN <- c(quad = "Quadratic design", inter = "Interaction design")
+ALB <- c(quad = "a2", inter = "a3")
+set.seed(7); PICK <- sample(DMM$nsim, 60)
+draw_devcurves <- function() {
+  op <- par(mfrow = c(2, 1 + max(lengths(DMM$a_grid))), oma = c(2.2, 4.4, 0, 0.3),
+            mar = c(0.4, 0.4, 3.0, 0.4), mgp = c(2.3, 0.5, 0), tcl = -0.35, pty = "s")
+  par(cex = 0.85)             # mfrow with 3+ columns would otherwise shrink text to 66%
+  on.exit(par(op))
+  shade <- function(pr) {
+    h <- hist(pr, breaks = seq(0, 1, by = 0.02), plot = FALSE)
+    rect(h$breaks[-length(h$breaks)], 0, h$breaks[-1], 0.15 * h$density / max(h$density),
+         col = "grey85", border = NA)
+  }
+  frame <- function(j, ds, main) {
+    plot(NA, xlim = c(0, 1), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = ""); box()
+    axis(1, labels = ds == "inter"); axis(2, labels = j == 1)
+    if (j == 1) {
+      mtext("True risk", side = 2, line = 1.7, cex = 0.85, xpd = NA)
+      mtext(DSN[[ds]], side = 2, line = 3.0, cex = 0.9, font = 2, xpd = NA)
+    }
+    title(main = main, line = 0.4, cex.main = 1)
+    abline(0, 1, lty = 3, col = "grey40")
+  }
+  for (ds in c("quad", "inter")) {
+    tp <- plogis(if (ds == "quad") ZC else sqrt(2) * ZC)     # true model: lp = x or x1 + x2
+    frame(1, ds, "True model\ntrue ICI = 0"); shade(tp)
+    lines(range(tp), range(tp), lwd = 2.5)
+    if (ds == "quad")
+      legend("topleft", bty = "n", cex = 0.75, lwd = c(1, 2.5), col = c("grey55", "black"),
+             legend = c("60 miscalibrated models", "population fit"))
+    for (j in seq_along(DMM$a_grid[[ds]])) {
+      a  <- DMM$a_grid[[ds]][j]
+      M  <- DMR[DMR$sim == ds & DMR$a == a, ]
+      qi <- 1000 * quantile(M$ici, c(0.25, 0.5, 0.75), names = FALSE)
+      pc <- dev_curve(ds, pop_fit(ds, a), a)
+      frame(j + 1, ds, sprintf("%s = %g\ntrue ICI %.0f (IQR %.0f-%.0f)", ALB[[ds]], a, qi[2], qi[1], qi[3]))
+      shade(pc$pr)
+      cfc <- grep("^cf", names(M), value = TRUE)
+      for (r in PICK) {
+        cr <- dev_curve(ds, unlist(M[M$rep == r, cfc]), a)
+        lines(cr$pr, cr$g, col = adjustcolor("grey55", 0.45), lwd = 0.8)
+      }
+      lines(pc$pr, pc$g, lwd = 2.5)
+    }
+  }
+  mtext("Predicted risk", side = 1, line = 1.1, outer = TRUE, cex = 0.85)
+}
+for (dv in c("pdf", "png")) {
+  fn <- file.path("../results/figures", paste0("fig_dev_curves.", dv))
+  if (dv == "pdf") pdf(fn, width = 9, height = 5.2) else png(fn, width = 1260, height = 728, res = 140)
+  draw_devcurves(); invisible(dev.off())
+}
+draw_devcurves()
+## population fits, and the replicates' mean coefficients for comparison
+do.call(rbind, lapply(c("quad", "inter"), function(ds) do.call(rbind, lapply(DMM$a_grid[[ds]], function(a) {
+  M <- DMR[DMR$sim == ds & DMR$a == a, ]; cfc <- grep("^cf", names(M), value = TRUE)
+  data.frame(sim = ds, a = a, pop = paste(sprintf("%.3f", pop_fit(ds, a)), collapse = ", "),
+             mean_rep = paste(sprintf("%.3f", colMeans(M[cfc])), collapse = ", "),
+             ici_median_1e3 = round(1000 * median(M$ici), 1))
+}))))
+```
