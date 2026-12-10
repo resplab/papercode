@@ -10,7 +10,7 @@ Submitted to *Diagnostic and Prognostic Research*. Preprint:
 [arXiv:2611.33846](https://arxiv.org/abs/2611.33846).
 
 The bias-correction methods themselves are implemented in the *predtools* R
-package, as `cal_summary()` ([version 0.0.4](https://github.com/resplab/predtools/tree/v0.0.4)).
+package, as `cal_summary()` ([version 0.0.5](https://github.com/resplab/predtools/tree/v0.0.5)).
 This folder holds the code for the simulation studies, the GUSTO-I analyses,
 and the figures and tables of the paper.
 
